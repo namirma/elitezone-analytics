@@ -1,0 +1,54 @@
+[server]
+enableStaticServing = true
+
+[theme]
+base                     = "light"
+primaryColor             = "#4f46e5"
+backgroundColor          = "#ffffff"
+secondaryBackgroundColor = "#f7f8fa"
+textColor                = "#0f172a"
+font                     = "Estedad"
+
+# ── Estedad (Persian / Arabic glyphs) ──────────────────────────────
+[[theme.fontFaces]]
+family = "Estedad"
+url    = "app/static/estedad-arabic-400.woff2"
+weight = 400
+[[theme.fontFaces]]
+family = "Estedad"
+url    = "app/static/estedad-arabic-500.woff2"
+weight = 500
+[[theme.fontFaces]]
+family = "Estedad"
+url    = "app/static/estedad-arabic-600.woff2"
+weight = 600
+[[theme.fontFaces]]
+family = "Estedad"
+url    = "app/static/estedad-arabic-700.woff2"
+weight = 700
+[[theme.fontFaces]]
+family = "Estedad"
+url    = "app/static/estedad-arabic-800.woff2"
+weight = 800
+
+# ── EstedadLatin (Latin letters / digits fallback) ─────────────────
+[[theme.fontFaces]]
+family = "EstedadLatin"
+url    = "app/static/estedad-latin-400.woff2"
+weight = 400
+[[theme.fontFaces]]
+family = "EstedadLatin"
+url    = "app/static/estedad-latin-500.woff2"
+weight = 500
+[[theme.fontFaces]]
+family = "EstedadLatin"
+url    = "app/static/estedad-latin-600.woff2"
+weight = 600
+[[theme.fontFaces]]
+family = "EstedadLatin"
+url    = "app/static/estedad-latin-700.woff2"
+weight = 700
+[[theme.fontFaces]]
+family = "EstedadLatin"
+url    = "app/static/estedad-latin-800.woff2"
+weight = 800

@@ -15,7 +15,7 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from sqlalchemy import create_engine, text
-from datetime import date, timedelta
+from datetime import date, datetime, timedelta, timezone
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Page config
@@ -382,6 +382,7 @@ SEGMENT_FA = {
 # `completed` در بازطراحی حذف شد و `partially_delivered` اضافه؛ این ثابت در شش
 # کوئریِ درآمد/KPI/RFM درون‌ریزی می‌شود، پس واگراییِ آن با بک‌اند یعنی عددهای
 # بی‌صدا غلط، نه خطا.
+# عمداً آینه‌ی CalculateCustomerRfm::statsQuery است، نه payment_status — فقط همراهِ بک‌اند عوضش کن.
 SUCCESS_SQL = "('delivered','partially_delivered','shipped')"
 
 
@@ -534,8 +535,10 @@ def _gre_to_jal(gy: int, gm: int, gd: int):
 
 
 def j_label(d, fmt="short") -> str:
-    """فرمت فارسی تاریخ: 'short'→ ۱۵/۳  'month'→ خرداد ۱۴۰۴  'full'→ ۱۵ خرداد"""
+    """فرمت فارسی تاریخ: 'short'→ ۱۵/۳  'month'→ خرداد ۱۴۰۴  'full'→ ۱۵ خرداد  'date'→ ۱۴۰۴/۰۳/۱۵"""
     jy, jm, jd = _gre_to_jal(d.year, d.month, d.day)
+    if fmt == "date":
+        return f"{jy}/{jm:02d}/{jd:02d}".translate(_FA)
     if fmt == "month":
         return f"{J_MONTHS[jm - 1]} {fa(jy, sep=False)}"
     if fmt == "full":
@@ -559,6 +562,50 @@ def jalali_x_ticks(date_series, n=6):
 def df_csv(df: pd.DataFrame) -> bytes:
     """DataFrame → UTF-8-BOM CSV برای Excel."""
     return df.to_csv(index=False).encode("utf-8-sig")
+
+
+def jalali_months(daily: pd.DataFrame) -> pd.DataFrame:
+    """جمع‌های روزانه‌ی (d, revenue, orders) → ماهِ شمسی با ستون‌های month/revenue/orders.
+    ژوئن از ۱۱ خرداد تا ۹ تیر است؛ ماهِ میلادی را با برچسبِ شمسی نشان دادن غلط بود."""
+    if daily.empty:
+        return pd.DataFrame(columns=["month", "revenue", "orders"])
+    jal = [_gre_to_jal(t.year, t.month, t.day) for t in pd.to_datetime(daily["d"])]
+    g = (daily.assign(jy=[j[0] for j in jal], jm=[j[1] for j in jal])
+              .groupby(["jy", "jm"], as_index=False)[["revenue", "orders"]].sum())
+    g["month"] = [f"{J_MONTHS[m - 1]} {fa(y, sep=False)}" for y, m in zip(g["jy"], g["jm"])]
+    return g[["month", "revenue", "orders"]]
+
+
+# ── Tehran time ─────────────────────────────────────────────────────────────
+# PHP همه‌ی timestampها را UTC می‌نویسد (`app.timezone = UTC`) ولی مدیر روزِ تهران را
+# می‌خواهد: سفارشِ ۰۰:۰۰ تا ۰۳:۳۰ تهران در UTC هنوز «دیروز» است. ایران از ۱۴۰۱ ساعتِ
+# تابستانی ندارد، پس offsetِ ثابت درست است و CONVERT_TZ با offsetِ عددی به جدول‌های
+# timezoneِ MySQL نیاز ندارد. «اکنون» هم باید UTC_TIMESTAMP() باشد، نه NOW() که
+# ساعتِ سرورِ دیتابیس است.
+TEHRAN_OFFSET = "+03:30"
+TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
+TEHRAN_DELTA = pd.Timedelta(hours=3, minutes=30)
+
+
+def teh(col: str) -> str:
+    """ستونِ UTC → ساعت تهران، برای DATE()/DAYOFWEEK()/DATE_FORMAT()."""
+    return f"CONVERT_TZ({col},'+00:00','{TEHRAN_OFFSET}')"
+
+
+def tehran_today() -> date:
+    return datetime.now(TEHRAN_TZ).date()
+
+
+# جستجوها پس از `intelligence.searches.retention_days` (env SEARCHES_RETENTION_DAYS،
+# پیش‌فرض ۹۰) پاک می‌شوند و جدولِ تجمیعی ندارند؛ بازه‌ی بلندتر یعنی شمارشِ ناقصِ
+# بی‌صدا. پس آمارِ جستجو به همین پنجره بریده و در UI گفته می‌شود.
+SEARCH_RETENTION_DAYS = 90
+
+
+def search_window(start: date, end: date):
+    """(شروعِ مؤثر، پایان، بریده شد؟) — شروع هرگز قبل از قدیمی‌ترین روزِ کاملِ نگه‌داری‌شده نیست."""
+    floor = tehran_today() - timedelta(days=SEARCH_RETENTION_DAYS - 1)
+    return max(start, floor), end, start < floor
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -600,7 +647,8 @@ def data_freshness():
     """زمان آخرین سفارش در دیتابیس — نشان می‌دهد این اعداد تا چه لحظه‌ای به‌روزند."""
     try:
         ts = query("SELECT MAX(created_at) AS m FROM orders").iloc[0, 0]
-        return pd.Timestamp(ts) if ts is not None else None
+        # ستون UTC است؛ چیپ ساعتِ تهران را نشان می‌دهد.
+        return pd.Timestamp(ts) + TEHRAN_DELTA if ts is not None and pd.notna(ts) else None
     except Exception as exc:
         _capture("هدر · تازگی داده", exc)
         return None
@@ -657,8 +705,8 @@ def demo_dashboard(start: date, end: date) -> dict:
     tp = _rng(3)
     top = pd.DataFrame({
         "محصول": PRODUCTS[:6],
-        "تعداد": tp.integers(420, 1850, 6),
-    }).sort_values("تعداد", ascending=False).reset_index(drop=True)
+        "وزن": tp.integers(420, 1850, 6) * 1000,          # کیلوگرم، مثل order_items.weight
+    }).sort_values("وزن", ascending=False).reset_index(drop=True)
 
     # فقط وضعیت‌های زنده‌ی `Order::STATUS_*` — `completed` و `pending` در
     # بازطراحی حذف شدند (مهاجرت remap_deleted_order_statuses).
@@ -678,7 +726,7 @@ def demo_dashboard(start: date, end: date) -> dict:
         "id": [f"#{m}" for m in range(10472, 10462, -1)],
         "amount": (ro.integers(3, 55, 10) * 1_000_000),
         "status": ro.choice(statuses, 10, p=[.40, .16, .12, .1, .13, .09]),
-        "date": [(end - timedelta(days=int(i))).strftime("%Y/%m/%d") for i in range(10)],
+        "date": [j_label(end - timedelta(days=int(i)), "date") for i in range(10)],
         "customer": [f"۰۹{fa(ro.integers(100000000, 399999999), sep=False)}" for _ in range(10)],
     })
 
@@ -718,7 +766,7 @@ def demo_inventory() -> pd.DataFrame:
 def _rev_orders(start: str, end: str):
     df = query(f"""
         SELECT COALESCE(SUM(final_amount),0) AS rev, COUNT(*) AS cnt
-        FROM orders WHERE status IN {SUCCESS_SQL} AND DATE(created_at) BETWEEN :s AND :e
+        FROM orders WHERE status IN {SUCCESS_SQL} AND DATE({teh('created_at')}) BETWEEN :s AND :e
     """, {"s": start, "e": end})
     return int(df.iloc[0]["rev"]), int(df.iloc[0]["cnt"])
 
@@ -751,14 +799,14 @@ def real_dashboard(start: date, end: date) -> dict:
         churn_rate = round(c_churn / c_total * 100, 1) if c_total else 0.0
 
     rev_series = query(f"""
-        SELECT DATE(created_at) AS d, SUM(final_amount) AS total, COUNT(*) AS orders
-        FROM orders WHERE status IN {SUCCESS_SQL} AND DATE(created_at) BETWEEN :s AND :e
+        SELECT DATE({teh('created_at')}) AS d, SUM(final_amount) AS total, COUNT(*) AS orders
+        FROM orders WHERE status IN {SUCCESS_SQL} AND DATE({teh('created_at')}) BETWEEN :s AND :e
         GROUP BY d ORDER BY d
     """, {"s": s, "e": e})
 
     wk = query(f"""
-        SELECT DAYOFWEEK(created_at) AS dow, SUM(final_amount) AS total
-        FROM orders WHERE status IN {SUCCESS_SQL} AND DATE(created_at) BETWEEN :s AND :e
+        SELECT DAYOFWEEK({teh('created_at')}) AS dow, SUM(final_amount) AS total
+        FROM orders WHERE status IN {SUCCESS_SQL} AND DATE({teh('created_at')}) BETWEEN :s AND :e
         GROUP BY dow
     """, {"s": s, "e": e})
     wvals = [0.0] * 7
@@ -766,12 +814,18 @@ def real_dashboard(start: date, end: date) -> dict:
         wvals[DOW2IDX[int(row["dow"])]] = float(row["total"] or 0)
     weekday = pd.DataFrame({"day": WEEK, "total": wvals})
 
+    # هر سه مرحله روی پنجره‌ی نگه‌داریِ جستجو؛ وگرنه نرخِ تبدیل جستجوی بریده را با
+    # سبد/سفارشِ کاملِ بازه تقسیم می‌کرد. سبدِ مهمان با session_id شمرده می‌شود و
+    # سفارشِ لغوشده خرید نیست — همان تعریفِ تبِ «رفتار».
+    search_since = None
     try:
-        _fp = {"s": s, "e": e}
-        sr = query("SELECT COUNT(*) n FROM searches WHERE DATE(created_at) BETWEEN :s AND :e", _fp).iloc[0, 0]
-        ca = query("SELECT COUNT(DISTINCT user_id) n FROM cart_events WHERE action_type='add' AND DATE(created_at) BETWEEN :s AND :e", _fp).iloc[0, 0]
-        oo = query("SELECT COUNT(DISTINCT placer_user_id) n FROM orders WHERE DATE(created_at) BETWEEN :s AND :e", _fp).iloc[0, 0]
+        fs, fe, _clip = search_window(start, end)
+        _fp = {"s": fs.strftime("%Y-%m-%d"), "e": fe.strftime("%Y-%m-%d")}
+        sr = query(f"SELECT COUNT(*) n FROM searches WHERE DATE({teh('created_at')}) BETWEEN :s AND :e", _fp).iloc[0, 0]
+        ca = query(f"SELECT COUNT(DISTINCT COALESCE(user_id,session_id)) n FROM cart_events WHERE action_type='add' AND DATE({teh('created_at')}) BETWEEN :s AND :e", _fp).iloc[0, 0]
+        oo = query(f"SELECT COUNT(DISTINCT placer_user_id) n FROM orders WHERE status <> 'cancelled' AND DATE({teh('created_at')}) BETWEEN :s AND :e", _fp).iloc[0, 0]
         funnel = {"searches": int(sr), "carts": int(ca), "orders": int(oo)}
+        search_since = fs if _clip else None
     except Exception as exc:
         _capture("داشبورد · قیف فروش", exc)
         funnel = {"searches": 0, "carts": 0, "orders": 0}
@@ -784,26 +838,31 @@ def real_dashboard(start: date, end: date) -> dict:
         _capture("داشبورد · سگمنت RFM", exc)
         rfm = pd.DataFrame(columns=["segment", "count"])
 
+    # وزن (کیلوگرم) نه quantity: واحدِ quantity در هر سطر فرق دارد و جمعش بی‌معناست.
+    # LEFT JOIN چون product_variant_id حالا nullable است؛ نامِ snapshotِ سطر فالبک است.
     top = query(f"""
-        SELECT p.name AS محصول, COALESCE(SUM(oi.quantity),0) AS تعداد
+        SELECT COALESCE(p.name, oi.product_name) AS محصول, COALESCE(SUM(oi.weight),0) AS وزن
         FROM order_items oi
-        JOIN orders o          ON oi.order_id = o.id
-        JOIN product_variants pv ON oi.product_variant_id = pv.id
-        JOIN products p          ON pv.product_id = p.id
+        JOIN orders o               ON oi.order_id = o.id
+        LEFT JOIN product_variants pv ON oi.product_variant_id = pv.id
+        LEFT JOIN products p          ON pv.product_id = p.id
         WHERE o.status IN {SUCCESS_SQL}
-        GROUP BY oi.product_variant_id, p.name ORDER BY تعداد DESC LIMIT 6
+        GROUP BY محصول ORDER BY وزن DESC LIMIT 6
     """)
 
     order_status = query("SELECT status, COUNT(*) AS count FROM orders GROUP BY status ORDER BY count DESC")
 
     recent = query("""
         SELECT COALESCE(o.order_number, CONCAT('#', o.id)) AS id,
-               o.final_amount AS amount, o.status,
-               DATE_FORMAT(o.created_at,'%Y/%m/%d') AS date,
+               o.final_amount AS amount, o.status, o.created_at,
                COALESCE(u.mobile,'—') AS customer
         FROM orders o LEFT JOIN users u ON o.placer_user_id=u.id
         ORDER BY o.created_at DESC LIMIT 10
     """)
+    # تاریخِ شمسیِ روزِ تهران (ستون UTC است)
+    recent["date"] = [j_label((pd.Timestamp(t) + TEHRAN_DELTA).date(), "date") if pd.notna(t) else "—"
+                      for t in recent["created_at"]]
+    recent = recent[["id", "amount", "status", "date", "customer"]]
 
     return {
         "kpis": {
@@ -819,6 +878,7 @@ def real_dashboard(start: date, end: date) -> dict:
         "recent": recent, "avg_clv": avg_clv, "avg_orders": avg_orders,
         "aov": int(rev / orders) if orders else 0,
         "conversion": round(funnel["orders"] / funnel["searches"] * 100, 1) if funnel["searches"] else 0.0,
+        "search_since": search_since,
     }
 
 
@@ -862,32 +922,43 @@ def demo_behavior(start: date, end: date) -> dict:
 def real_behavior(start: date, end: date) -> dict:
     s, e = start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
     p = {"s": s, "e": e}
+    # آمارِ جستجو فقط روی پنجره‌ی نگه‌داری؛ سبد/سفارش/بازدید کلِ بازه را می‌گیرند.
+    fs, _, clipped = search_window(start, end)
+    sp = {"s": fs.strftime("%Y-%m-%d"), "e": e}
 
-    def scalar(sql, default=0):
+    def scalar(sql, params, default=0):
         try:
-            return int(query(sql, p).iloc[0, 0] or 0)
+            return int(query(sql, params).iloc[0, 0] or 0)
         except Exception as exc:
             _capture("رفتار · شمارنده‌ها", exc)
             return default
 
-    total = scalar("SELECT COUNT(*) FROM searches WHERE DATE(created_at) BETWEEN :s AND :e")
-    zero_n = scalar("SELECT COUNT(*) FROM searches WHERE results_count=0 AND DATE(created_at) BETWEEN :s AND :e")
-    carts = scalar("SELECT COUNT(DISTINCT COALESCE(user_id,session_id)) FROM cart_events WHERE action_type='add' AND DATE(created_at) BETWEEN :s AND :e")
-    buyers = scalar("SELECT COUNT(DISTINCT placer_user_id) FROM orders WHERE DATE(created_at) BETWEEN :s AND :e")
-    views = scalar("SELECT COUNT(*) FROM product_views WHERE DATE(viewed_at) BETWEEN :s AND :e")
+    total = scalar(f"SELECT COUNT(*) FROM searches WHERE DATE({teh('created_at')}) BETWEEN :s AND :e", sp)
+    zero_n = scalar(f"SELECT COUNT(*) FROM searches WHERE results_count=0 AND DATE({teh('created_at')}) BETWEEN :s AND :e", sp)
+    carts = scalar(f"SELECT COUNT(DISTINCT COALESCE(user_id,session_id)) FROM cart_events WHERE action_type='add' AND DATE({teh('created_at')}) BETWEEN :s AND :e", p)
+    buyers = scalar(f"SELECT COUNT(DISTINCT placer_user_id) FROM orders WHERE status <> 'cancelled' AND DATE({teh('created_at')}) BETWEEN :s AND :e", p)
+    # خامِ `product_views` پس از ۹۰ روز پاک می‌شود و `product_view_daily` ماندگار است؛
+    # روزهایی که هنوز rollup نشده‌اند (دست‌کم امروز) از خام اضافه می‌شوند. `view_date`
+    # همان DATE(viewed_at) به UTC است (RollupProductViewsJob)، پس اینجا روزِ تهران ممکن نیست.
+    views = scalar("""
+        SELECT (SELECT COALESCE(SUM(views),0) FROM product_view_daily WHERE view_date BETWEEN :s AND :e)
+             + (SELECT COUNT(*) FROM product_views
+                 WHERE DATE(viewed_at) BETWEEN :s AND :e
+                   AND DATE(viewed_at) > COALESCE((SELECT MAX(view_date) FROM product_view_daily), '1000-01-01'))
+    """, p)
 
     try:
-        top = query("SELECT query AS q, COUNT(*) AS count FROM searches WHERE DATE(created_at) BETWEEN :s AND :e GROUP BY query ORDER BY count DESC LIMIT 10", p)
+        top = query(f"SELECT query AS q, COUNT(*) AS count FROM searches WHERE DATE({teh('created_at')}) BETWEEN :s AND :e GROUP BY query ORDER BY count DESC LIMIT 10", sp)
     except Exception as exc:
         _capture("رفتار · پرتکرارترین جستجوها", exc)
         top = pd.DataFrame(columns=["q", "count"])
     try:
-        zero = query("SELECT query AS q, COUNT(*) AS count FROM searches WHERE results_count=0 AND DATE(created_at) BETWEEN :s AND :e GROUP BY query ORDER BY count DESC LIMIT 8", p)
+        zero = query(f"SELECT query AS q, COUNT(*) AS count FROM searches WHERE results_count=0 AND DATE({teh('created_at')}) BETWEEN :s AND :e GROUP BY query ORDER BY count DESC LIMIT 8", sp)
     except Exception as exc:
         _capture("رفتار · جستجوهای بدون‌نتیجه", exc)
         zero = pd.DataFrame(columns=["q", "count"])
     try:
-        trend = query("SELECT DATE(created_at) AS d, COUNT(*) AS count FROM searches WHERE DATE(created_at) BETWEEN :s AND :e GROUP BY d ORDER BY d", p)
+        trend = query(f"SELECT DATE({teh('created_at')}) AS d, COUNT(*) AS count FROM searches WHERE DATE({teh('created_at')}) BETWEEN :s AND :e GROUP BY d ORDER BY d", sp)
     except Exception as exc:
         _capture("رفتار · روند جستجو", exc)
         trend = pd.DataFrame(columns=["d", "count"])
@@ -898,6 +969,7 @@ def real_behavior(start: date, end: date) -> dict:
         "abandon_rate": round((1 - buyers / carts) * 100, 1) if carts else 0.0,
         "view_purchase": round(buyers / views * 100, 1) if views else 0.0,
         "top": top, "zero": zero, "trend": trend,
+        "search_since": fs if clipped else None,
     }
 
 
@@ -930,13 +1002,13 @@ def real_cohort():
     try:
         df = query(f"""
             WITH firstp AS (
-              SELECT placer_user_id uid, DATE_FORMAT(MIN(created_at),'%Y-%m') cohort
+              SELECT placer_user_id uid, DATE_FORMAT(MIN({teh('created_at')}),'%Y-%m') cohort
               FROM orders WHERE status IN {SUCCESS_SQL} GROUP BY placer_user_id
             ),
             acts AS (
-              SELECT placer_user_id uid, DATE_FORMAT(created_at,'%Y-%m') m
+              SELECT placer_user_id uid, DATE_FORMAT({teh('created_at')},'%Y-%m') m
               FROM orders WHERE status IN {SUCCESS_SQL}
-              GROUP BY placer_user_id, DATE_FORMAT(created_at,'%Y-%m')
+              GROUP BY placer_user_id, DATE_FORMAT({teh('created_at')},'%Y-%m')
             )
             SELECT f.cohort AS cohort,
                    PERIOD_DIFF(CAST(REPLACE(a.m,'-','') AS UNSIGNED),
@@ -975,6 +1047,26 @@ _TX_TYPES = {
 # فقط این دو نوع، جابه‌جاییِ **نقدِ واقعی** کیف‌پول‌اند. بقیه انتقال بین
 # `balance` و `balance_hold` همان کاربرند و در جریان نقدی نباید شمرده شوند.
 _CASH_TYPES = ("deposit", "withdraw")
+
+# «پولِ واقعی» = پایان‌یافته و بدونِ `meta.code`. هر پرداختِ سفارش ردیف‌های دفترِ داخلی
+# (WO → WSSG → WS …، `WalletTransactionEngine`) با `meta.code` می‌نویسد که جابه‌جایی بین
+# کیف‌پول‌هاست، نه ورود/خروجِ پول؛ درخواستِ برداشتِ بانکی هم تا تسویه `pending` است و
+# ممکن است `rejected` شود.
+_CASH_WHERE = "status = 'confirmed' AND JSON_EXTRACT(meta,'$.code') IS NULL"
+
+# نمودارِ ترکیب همان فیلترِ دفتر را دارد ولی `hold` را هم می‌پذیرد: `fee_hold` همیشه با
+# وضعیتِ `hold` نوشته می‌شود و با `confirmed` تنها، کلِ آن برش ناپدید می‌شد.
+_TX_MIX_WHERE = "status IN ('confirmed','hold') AND JSON_EXTRACT(meta,'$.code') IS NULL"
+
+
+def system_wallet_user_ids() -> dict:
+    """صاحبانِ کیف‌پول‌های سیستمی — آینه‌ی `config/financial.php` بک‌اند.
+    `system_user_id` (env FINANCIAL_SYSTEM_USER_ID، پیش‌فرض ۱) صاحبِ WSSG و `vat_user_id`
+    (env FINANCIAL_VAT_USER_ID، پیش‌فرض همان system) صاحبِ WVAT. مقدارِ هر محیط را در
+    secrets.toml زیر [financial] بگذار؛ این اعداد فقط پیش‌فرض‌های خودِ بک‌اندند."""
+    cfg = st.secrets.get("financial", {})
+    sys_id = int(cfg.get("system_user_id", 1))
+    return {"sys": sys_id, "vat": int(cfg.get("vat_user_id", sys_id))}
 
 
 def demo_financial(start: date, end: date) -> dict:
@@ -1020,25 +1112,26 @@ def demo_financial(start: date, end: date) -> dict:
 def real_financial(start: date, end: date) -> dict:
     s, e = start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
     try:
-        monthly = query(f"""
-            SELECT DATE_FORMAT(created_at,'%Y-%m-01') AS mon,
+        # جمعِ روزانه (روزِ تهران) و گروه‌بندیِ شمسی در pandas. ستون‌ها باید دقیقاً
+        # month/revenue/orders بمانند: جدولِ خروجی سه نامِ ستون می‌گذارد و ستونِ اضافه‌ی
+        # قبلی (`mon`) آنجا ValueError می‌داد.
+        monthly = jalali_months(query(f"""
+            SELECT DATE({teh('created_at')}) AS d,
                    SUM(final_amount) AS revenue,
                    COUNT(*) AS orders
             FROM orders WHERE status IN {SUCCESS_SQL}
-              AND DATE(created_at) BETWEEN :s AND :e
-            GROUP BY mon ORDER BY mon
-        """, {"s": s, "e": e})
-        if not monthly.empty:
-            monthly["month"] = monthly["mon"].apply(
-                lambda x: j_label(pd.Timestamp(x).date(), "month"))
+              AND DATE({teh('created_at')}) BETWEEN :s AND :e
+            GROUP BY d ORDER BY d
+        """, {"s": s, "e": e}))
     except Exception as exc:
         _capture("مالی · درآمد ماهانه", exc)
         monthly = pd.DataFrame(columns=["month", "revenue", "orders"])
 
     try:
-        tx = query("""
+        tx = query(f"""
             SELECT type, COUNT(*) AS count, COALESCE(SUM(ABS(amount)),0) AS volume
             FROM wallet_transactions
+            WHERE {_TX_MIX_WHERE}
             GROUP BY type ORDER BY volume DESC
         """)
     except Exception as exc:
@@ -1052,11 +1145,11 @@ def real_financial(start: date, end: date) -> dict:
     _cash = "'" + "','".join(_CASH_TYPES) + "'"
     try:
         wt = query(f"""
-            SELECT DATE(created_at) AS d,
+            SELECT DATE({teh('created_at')}) AS d,
                    COALESCE(SUM(CASE WHEN type='deposit'  THEN ABS(amount) ELSE 0 END),0) AS dep,
                    COALESCE(SUM(CASE WHEN type='withdraw' THEN ABS(amount) ELSE 0 END),0) AS wd
             FROM wallet_transactions
-            WHERE type IN ({_cash}) AND DATE(created_at) BETWEEN :s AND :e
+            WHERE type IN ({_cash}) AND {_CASH_WHERE} AND DATE({teh('created_at')}) BETWEEN :s AND :e
             GROUP BY d ORDER BY d
         """, {"s": s, "e": e})
         wt["net"] = wt["dep"] - wt["wd"]
@@ -1071,7 +1164,7 @@ def real_financial(start: date, end: date) -> dict:
         try:
             return int(query(
                 "SELECT COALESCE(SUM(ABS(amount)),0) v FROM wallet_transactions "
-                "WHERE type = :t AND DATE(created_at) BETWEEN :s AND :e",
+                f"WHERE type = :t AND {_CASH_WHERE} AND DATE({teh('created_at')}) BETWEEN :s AND :e",
                 {"t": kind, "s": s, "e": e},
             ).iloc[0, 0])
         except Exception as exc:
@@ -1083,7 +1176,13 @@ def real_financial(start: date, end: date) -> dict:
     # موجودیِ واقعی از خودِ `wallets` می‌آید؛ `balance_hold` وجهِ امانیِ در گردشِ
     # تسویه است (کارمزد الیت‌یار، مالیات مودیان، بدهی تأمین‌کننده).
     try:
-        _w = query("SELECT COALESCE(SUM(balance),0) b, COALESCE(SUM(balance_hold),0) h FROM wallets")
+        # موجودیِ آزاد بدونِ کیف‌پول‌های سیستمی (WSSG/WVAT) — آن پولِ واسطِ پلتفرم است، نه
+        # موجودیِ کاربران. وجهِ امانی عمداً کامل می‌ماند (مالیاتِ امانی هم جزوِ آن است).
+        _w = query(
+            "SELECT COALESCE(SUM(CASE WHEN user_id NOT IN (:sys, :vat) THEN balance ELSE 0 END),0) b, "
+            "COALESCE(SUM(balance_hold),0) h FROM wallets",
+            system_wallet_user_ids(),
+        )
         wallet_bal, wallet_hold = int(_w.iloc[0]["b"]), int(_w.iloc[0]["h"])
     except Exception as exc:
         _capture("مالی · موجودی کیف‌پول‌ها", exc)
@@ -1184,8 +1283,21 @@ def real_winback() -> dict:
     except Exception as exc:
         _capture("بازگشت مشتری · فهرست", exc)
         df = pd.DataFrame(columns=["mobile", "segment", "recency_days", "frequency", "monetary_total"])
-    counts = {s: int((df["segment"] == s).sum()) for s in WINBACK_SEGS}
-    total = int(df["monetary_total"].sum()) if not df.empty else 0
+    # KPIها از aggregateِ بدون LIMIT؛ فهرستِ بالا عمداً ۲۰۰تایی است و جمعش کف است، نه کل.
+    counts = {s: 0 for s in WINBACK_SEGS}
+    total = 0
+    try:
+        agg = query("""
+            SELECT segment, COUNT(*) AS n, COALESCE(SUM(monetary_total),0) AS value
+            FROM customer_stats
+            WHERE segment IN ('at_risk','hibernating','lost')
+            GROUP BY segment
+        """)
+        for _, row in agg.iterrows():
+            counts[row["segment"]] = int(row["n"])
+            total += int(row["value"])
+    except Exception as exc:
+        _capture("بازگشت مشتری · شمارنده‌ها", exc)
     return {"customers": df, "counts": counts, "total_value": total}
 
 
@@ -1236,14 +1348,14 @@ def real_abandonment(start: date, end: date) -> dict:
     p = {"s": s, "e": e}
     empty = pd.DataFrame(columns=["mobile", "hours_since", "items", "cart_value"])
     try:
-        df = query("""
+        df = query(f"""
             SELECT COALESCE(u.mobile,'—') AS mobile,
-                   TIMESTAMPDIFF(HOUR, ac.expired_at, NOW()) AS hours_since,
+                   TIMESTAMPDIFF(HOUR, ac.expired_at, UTC_TIMESTAMP()) AS hours_since,
                    COALESCE(JSON_LENGTH(ac.items),0) AS items,
                    ac.total_amount AS cart_value
             FROM abandoned_carts ac
             LEFT JOIN users u ON ac.user_id = u.id
-            WHERE DATE(ac.expired_at) BETWEEN :s AND :e
+            WHERE DATE({teh('ac.expired_at')}) BETWEEN :s AND :e
             ORDER BY ac.total_amount DESC
             LIMIT 200
         """, p)
@@ -1261,10 +1373,12 @@ def real_abandonment(start: date, end: date) -> dict:
             _capture("رهاسازی سبد · شمارنده", exc)
             return 0
 
-    abandoned = scalar("SELECT COUNT(*) FROM abandoned_carts WHERE DATE(expired_at) BETWEEN :s AND :e")
-    placed = scalar("SELECT COUNT(*) FROM orders WHERE DATE(created_at) BETWEEN :s AND :e")
+    # KPIها از aggregateِ بدون LIMIT؛ فهرستِ بالا فقط ۲۰۰ سبدِ پرارزش‌تر است.
+    abandoned = scalar(f"SELECT COUNT(*) FROM abandoned_carts WHERE DATE({teh('expired_at')}) BETWEEN :s AND :e")
+    lost = scalar(f"SELECT COALESCE(SUM(total_amount),0) FROM abandoned_carts WHERE DATE({teh('expired_at')}) BETWEEN :s AND :e")
+    # سفارشِ لغوشده «به نتیجه رسیده» نیست.
+    placed = scalar(f"SELECT COUNT(*) FROM orders WHERE status <> 'cancelled' AND DATE({teh('created_at')}) BETWEEN :s AND :e")
     total = abandoned + placed
-    lost = int(df["cart_value"].sum()) if not df.empty else 0
     return {
         "carts": df,
         "total_carts": total,
@@ -1273,7 +1387,7 @@ def real_abandonment(start: date, end: date) -> dict:
         "abandon_rate": round(abandoned / total * 100, 1) if total else 0.0,
         "lost_value": lost,
         "recoverable": int(lost * RECOVERY_RATE),
-        "avg_value": int(df["cart_value"].mean()) if not df.empty else 0,
+        "avg_value": int(lost / abandoned) if abandoned else 0,
     }
 
 
@@ -1326,7 +1440,7 @@ def real_delivery(start: date, end: date) -> dict:
 
     # پنجره روی `registered_at` بسته می‌شود، نه `created_at`: محموله همزمان با
     # سفارش ساخته می‌شود ولی تا ثبت بارنامه اصلاً وارد چرخه‌ی حمل نشده.
-    win = "registered_at IS NOT NULL AND DATE(registered_at) BETWEEN :s AND :e"
+    win = f"registered_at IS NOT NULL AND DATE({teh('registered_at')}) BETWEEN :s AND :e"
     registered = int(scalar(f"SELECT COUNT(*) FROM shipments WHERE {win}"))
     arrived = int(scalar(f"SELECT COUNT(*) FROM shipments WHERE {win} AND arrived_at IS NOT NULL"))
     delivered = int(scalar(f"SELECT COUNT(*) FROM shipments WHERE {win} AND delivered_at IS NOT NULL"))
@@ -1339,7 +1453,7 @@ def real_delivery(start: date, end: date) -> dict:
     expired = int(scalar(
         f"SELECT COUNT(*) FROM shipments WHERE {win} AND arrived_at IS NOT NULL "
         "AND delivered_at IS NULL AND returned_at IS NULL "
-        "AND delivery_deadline IS NOT NULL AND delivery_deadline < NOW()"))
+        "AND delivery_deadline IS NOT NULL AND delivery_deadline < UTC_TIMESTAMP()"))
 
     avg_to_arrive = float(scalar(
         f"SELECT AVG(TIMESTAMPDIFF(HOUR, registered_at, arrived_at)) FROM shipments "
@@ -1358,8 +1472,8 @@ def real_delivery(start: date, end: date) -> dict:
 
     try:
         trend = query(
-            f"SELECT DATE(delivered_at) AS d, COUNT(*) AS delivered FROM shipments "
-            f"WHERE delivered_at IS NOT NULL AND DATE(delivered_at) BETWEEN :s AND :e "
+            f"SELECT DATE({teh('delivered_at')}) AS d, COUNT(*) AS delivered FROM shipments "
+            f"WHERE delivered_at IS NOT NULL AND DATE({teh('delivered_at')}) BETWEEN :s AND :e "
             "GROUP BY d ORDER BY d", p)
     except Exception as exc:
         _capture("تحویل · روند تحویل", exc)
@@ -1369,7 +1483,7 @@ def real_delivery(start: date, end: date) -> dict:
     try:
         pending = query("""
             SELECT COALESCE(o.order_number, CONCAT('#', o.id)) AS `order`,
-                   TIMESTAMPDIFF(HOUR, NOW(), s.delivery_deadline) AS hours_left,
+                   TIMESTAMPDIFF(HOUR, UTC_TIMESTAMP(), s.delivery_deadline) AS hours_left,
                    COALESCE(s.actual_weight, s.weight, 0) AS weight
             FROM shipments s
             JOIN orders o ON s.order_id = o.id
@@ -1462,15 +1576,16 @@ def real_debt(start: date, end: date) -> dict:
 
     total_debt = int(scalar("SELECT COALESCE(SUM(debt_balance),0) FROM users WHERE debt_balance > 0"))
     debtors_count = int(scalar("SELECT COUNT(*) FROM users WHERE debt_balance > 0"))
-    # `credit_limit = 0` یعنی «بدون سقف تعریف‌شده»، پس نقضِ سقف نیست.
+    # `credit_limit = 0` یعنی «اعتبارِ صفر»، نه «بی‌سقف»: `DebtEngine::fitsWithinCreditLimit`
+    # هر بدهیِ بالای سقف را متوقف می‌کند، پس هر بدهکارِ بدون اعتبار از سقف گذشته است.
     over_limit = int(scalar(
-        "SELECT COUNT(*) FROM users WHERE credit_limit > 0 AND debt_balance > credit_limit"))
+        "SELECT COUNT(*) FROM users WHERE debt_balance > credit_limit"))
 
     try:
-        entries = query("""
+        entries = query(f"""
             SELECT type, COUNT(*) AS count, COALESCE(SUM(ABS(amount)),0) AS amount
             FROM debt_entries
-            WHERE DATE(created_at) BETWEEN :s AND :e
+            WHERE DATE({teh('created_at')}) BETWEEN :s AND :e
             GROUP BY type ORDER BY amount DESC
         """, p)
     except Exception as exc:
@@ -1487,13 +1602,15 @@ def real_debt(start: date, end: date) -> dict:
         _capture("بدهی · بدهکاران", exc)
         debtors = pd.DataFrame(columns=["mobile", "debt_balance", "credit_limit"])
 
-    # ردیفِ `repayment` منفی نوشته می‌شود، پس با ABS جدا می‌شود نه با علامت.
+    # جداسازی با علامت، نه با نوع: `repayment` منفی است ولی `adjustment` هم می‌تواند منفی
+    # باشد (`DebtEngine::settleAgainstGoods` بدهی را با `-$applied` کم می‌کند) و با ABS
+    # به‌اشتباه «بدهی جدید» شمرده می‌شد.
     try:
-        trend = query("""
-            SELECT DATE(created_at) AS d,
-                   COALESCE(SUM(CASE WHEN type <> 'repayment' THEN ABS(amount) ELSE 0 END),0) AS incurred,
-                   COALESCE(SUM(CASE WHEN type =  'repayment' THEN ABS(amount) ELSE 0 END),0) AS repaid
-            FROM debt_entries WHERE DATE(created_at) BETWEEN :s AND :e
+        trend = query(f"""
+            SELECT DATE({teh('created_at')}) AS d,
+                   COALESCE(SUM(IF(amount > 0, amount, 0)),0) AS incurred,
+                   COALESCE(SUM(IF(amount < 0, -amount, 0)),0) AS repaid
+            FROM debt_entries WHERE DATE({teh('created_at')}) BETWEEN :s AND :e
             GROUP BY d ORDER BY d
         """, p)
     except Exception as exc:
@@ -1576,6 +1693,7 @@ SUP_STATUS = {
 SUP_REQ_TYPES = {
     "order_cancellation": ("لغو سفارش", "#ef4444"),
     "catalog_addition":   ("افزودن به کاتالوگ", "#0891b2"),
+    "price_change":       ("تغییر قیمت", "#7c3aed"),
 }
 
 
@@ -1598,7 +1716,7 @@ def demo_supplier(start: date, end: date) -> dict:
     })
 
     reqs = pd.DataFrame({
-        "type": r.choice(list(SUP_REQ_TYPES), 9, p=[0.45, 0.55]),
+        "type": r.choice(list(SUP_REQ_TYPES), 9, p=[0.4, 0.45, 0.15]),
         "supplier": r.choice(names, 9),
         "age_hours": r.integers(1, 190, 9),
         "reason": ["کارخانه تعطیلات دارد و بار آماده نمی‌شود."] * 9,
@@ -1654,7 +1772,7 @@ def real_supplier(start: date, end: date) -> dict:
         "تأمین‌کننده · مبلغ تسویه",
         "SELECT COALESCE(SUM(payment_to_supplier),0) FROM orders "
         "WHERE weighing_completed_at IS NOT NULL "
-        "  AND DATE(weighing_completed_at) BETWEEN :s AND :e", p))
+        f"  AND DATE({teh('weighing_completed_at')}) BETWEEN :s AND :e", p))
 
     debt = int(scalar(
         "تأمین‌کننده · بدهی باز",
@@ -1679,12 +1797,12 @@ def real_supplier(start: date, end: date) -> dict:
 
     # ── روند پرداختی ──
     try:
-        trend = query("""
-            SELECT DATE(weighing_completed_at) AS d,
+        trend = query(f"""
+            SELECT DATE({teh('weighing_completed_at')}) AS d,
                    COALESCE(SUM(payment_to_supplier),0) AS payout
             FROM orders
             WHERE weighing_completed_at IS NOT NULL
-              AND DATE(weighing_completed_at) BETWEEN :s AND :e
+              AND DATE({teh('weighing_completed_at')}) BETWEEN :s AND :e
             GROUP BY d ORDER BY d
         """, p)
     except Exception as exc:
@@ -1704,7 +1822,7 @@ def real_supplier(start: date, end: date) -> dict:
             LEFT JOIN user_profiles up      ON up.user_id = u.id
             LEFT JOIN supplier_profiles sp  ON sp.user_id = u.id
             WHERE o.weighing_completed_at IS NOT NULL
-              AND DATE(o.weighing_completed_at) BETWEEN :s AND :e
+              AND DATE({teh('o.weighing_completed_at')}) BETWEEN :s AND :e
             GROUP BY os.supplier_user_id, supplier
             ORDER BY net_payout DESC
             LIMIT 12
@@ -1718,7 +1836,7 @@ def real_supplier(start: date, end: date) -> dict:
         reqs = query(f"""
             SELECT r.type,
                    {_SUPPLIER_NAME} AS supplier,
-                   TIMESTAMPDIFF(HOUR, r.created_at, NOW()) AS age_hours,
+                   TIMESTAMPDIFF(HOUR, r.created_at, UTC_TIMESTAMP()) AS age_hours,
                    r.reason
             FROM supplier_requests r
             JOIN users u              ON u.id  = r.supplier_user_id
@@ -1739,7 +1857,7 @@ def real_supplier(start: date, end: date) -> dict:
         aging = query(f"""
             SELECT {_SUPPLIER_NAME} AS supplier,
                    o.order_number,
-                   DATEDIFF(NOW(), o.weighing_completed_at)      AS days_open,
+                   DATEDIFF(UTC_TIMESTAMP(), o.weighing_completed_at) AS days_open,
                    COALESCE(o.supplier_vat_pending_amount, 0)    AS vat_held
             FROM orders o
             JOIN {_ORDER_SUPPLIER} os ON os.order_id = o.id
@@ -1839,7 +1957,7 @@ with st.sidebar:
         'این بازه روی داشبورد، مالی، تحویل، بدهی، تأمین‌کننده، رفتار و رهاسازی سبد اعمال می‌شود.</div>',
         unsafe_allow_html=True,
     )
-    _today = date.today()
+    _today = tehran_today()                     # «امروزِ» تهران، نه ساعتِ میزبانِ پنل
     _gp = st.selectbox(
         "بازه زمانی",
         ["۷ روز اخیر", "۳۰ روز اخیر", "۹۰ روز اخیر", "۶ ماه اخیر", "۱ سال اخیر", "امسال", "دلخواه"],
@@ -2005,7 +2123,10 @@ if tab == "داشبورد":
                 st.plotly_chart(style_fig(fig, 250), width="stretch", config=PLOT_CFG)
     with b2:
         with st.container(border=True):
-            card_title("🎯 قیف فروش", "بازه‌ی انتخابی")
+            _since = D.get("search_since")
+            card_title("🎯 قیف فروش",
+                       f"از {j_label(_since, 'full')} — جستجو فقط {fa(SEARCH_RETENTION_DAYS)} روز نگه‌داری می‌شود"
+                       if _since else "بازه‌ی انتخابی")
             fn = D["funnel"]
             if fn["searches"] <= 0:
                 empty_state("داده کافی برای قیف وجود ندارد.")
@@ -2039,22 +2160,22 @@ if tab == "داشبورد":
     c1, c2 = st.columns([2, 1])
     with c1:
         with st.container(border=True):
-            card_title("🏆 محصولات پرفروش", "بر اساس تعداد")
+            card_title("🏆 محصولات پرفروش", "بر اساس وزن فروخته‌شده (تن)")
             tp = D["top_products"].copy()
-            tp["تعداد"] = pd.to_numeric(tp["تعداد"], errors="coerce").fillna(0)
-            if tp.empty or tp["تعداد"].sum() == 0:
+            tp["وزن"] = pd.to_numeric(tp["وزن"], errors="coerce").fillna(0) / 1000   # کیلوگرم → تن
+            if tp.empty or tp["وزن"].sum() == 0:
                 empty_state("هنوز فروش ثبت‌شده‌ای برای محصولات نیست.")
             else:
-                tp = tp.sort_values("تعداد")
+                tp = tp.sort_values("وزن")
                 fig = go.Figure(go.Bar(
-                    x=tp["تعداد"], y=tp["محصول"], orientation="h",
-                    text=[fa(int(v)) for v in tp["تعداد"]], textposition="auto",
+                    x=tp["وزن"], y=tp["محصول"], orientation="h",
+                    text=[fa(round(float(v), 1)) for v in tp["وزن"]], textposition="auto",
                     textfont=dict(color="#fff", size=12, family=FONT),
                     marker=dict(color="#4f46e5"),
-                    hovertemplate="<b>%{y}</b><br>%{x} عدد<extra></extra>",
+                    hovertemplate="<b>%{y}</b><br>%{x:,.1f} تن<extra></extra>",
                 ))
                 fig.update_layout(barcornerradius=7)
-                fa_axis(fig, tp["تعداد"].max(), "x")
+                fa_axis(fig, tp["وزن"].max(), "x")
                 st.plotly_chart(style_fig(fig, 250, lm=155), width="stretch", config=PLOT_CFG)
     with c2:
         with st.container(border=True):
@@ -2489,16 +2610,15 @@ elif tab == "بدهی و تسویه":
             for _, _x in _debtors.head(60).iterrows():
                 _bal = float(_x["debt_balance"])
                 _lim = float(_x["credit_limit"])
-                if _lim <= 0:
-                    _room = '<span style="color:#9aa3b2;font-weight:600">سقفی تعریف نشده</span>'
-                elif _bal > _lim:
+                # سقفِ صفر = اعتبارِ صفر (همان قاعده‌ی DebtEngine)، نه «بی‌سقف»
+                if _bal > _lim:
                     _room = f'<span style="color:#be123c;font-weight:800">عبور از سقف — {fa_money(_bal - _lim)}</span>'
                 else:
                     _room = f'<span style="color:#15803d;font-weight:700">{fa_money(_lim - _bal)} باقی‌مانده</span>'
                 _drows += (
                     f"<tr><td>{str(_x['mobile']).translate(_FA)}</td>"
                     f"<td class='num'>{fa_money(_bal)}</td>"
-                    f"<td class='num'>{fa_money(_lim) if _lim > 0 else '—'}</td>"
+                    f"<td class='num'>{fa_money(_lim) if _lim > 0 else 'بدون اعتبار'}</td>"
                     f"<td>{_room}</td></tr>"
                 )
             st.markdown(
@@ -2535,6 +2655,9 @@ elif tab == "رفتار و جستجو":
     )
     st.markdown(f'<div class="kpi-grid" style="grid-template-columns:repeat(4,1fr)">{cards}</div>',
                 unsafe_allow_html=True)
+    if B.get("search_since"):
+        st.caption(f"🔎 جستجوها فقط {fa(SEARCH_RETENTION_DAYS)} روز نگه‌داری می‌شوند؛ آمارِ جستجو "
+                   f"از {j_label(B['search_since'], 'full')} است، نه از ابتدای بازه.")
 
     with st.container(border=True):
         card_title("📈 حجم جستجوی روزانه")
@@ -2841,7 +2964,8 @@ elif tab == "بازگشت مشتری":
         # ── Segment pie ──
         with st.container(border=True):
             card_title("🥧 ترکیب سگمنت‌های در خطر")
-            seg_counts = wb_customers["segment"].value_counts()
+            # از شمارنده‌ی بدون LIMIT، نه از فهرستِ ۲۰۰تایی
+            seg_counts = pd.Series({s: n for s, n in WB["counts"].items() if n}, dtype=int)
             seg_lbls = [WINBACK_SEGS.get(s, (s,))[0] for s in seg_counts.index]
             seg_clrs = [WINBACK_SEGS.get(s, (s, "#6b7280", "#f1f5f9"))[1] for s in seg_counts.index]
             fig = go.Figure(go.Pie(
@@ -2850,7 +2974,7 @@ elif tab == "بازگشت مشتری":
                 textinfo="percent+label", textfont=dict(family=FONT, size=12),
                 hovertemplate="<b>%{label}</b>: %{value}<extra></extra>",
             ))
-            total_wb = int(wb_customers.shape[0])
+            total_wb = int(seg_counts.sum())
             fig.update_layout(annotations=[dict(
                 text=fa(total_wb), x=.5, y=.5,
                 font=dict(size=20, color="#0b1220", family=FONT), showarrow=False)])

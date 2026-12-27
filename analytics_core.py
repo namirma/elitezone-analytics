@@ -179,6 +179,15 @@ def fa_money(rial, unit: bool = True) -> str:
     return f"{body} تومان" if unit else body
 
 
+def split_money(rial) -> tuple[str, str]:
+    """Split compact Persian Toman text into (numeral, unit) for uniform KPI cards."""
+    text = fa_money(rial)
+    if text == "—":
+        return "—", ""
+    num, sep, rest = text.partition(" ")
+    return num, rest if sep else ""
+
+
 def pct(cur, prev) -> float | None:
     """Percentage change using abs(prev) so negative denominators keep intuitive direction."""
     if cur is None or prev is None:

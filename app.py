@@ -42,6 +42,7 @@ from analytics_core import (
     sanitize_error,
     search_window,
     spark_svg,
+    split_money,
     teh,
     tehran_today,
     to_float,
@@ -57,7 +58,7 @@ logger = logging.getLogger("elitezone.analytics")
 # ═══════════════════════════════════════════════════════════════════════════════
 st.set_page_config(
     page_title="EliteZone Analytics",
-    page_icon="⚡",
+    page_icon=":material/monitoring:",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -70,220 +71,330 @@ FONT = "Estedad, EstedadLatin, system-ui, sans-serif"
 st.markdown("""
 <style>
 :root{
-  --bg:#f4f5f8; --card:#ffffff; --ink:#0b1220; --muted:#6b7280;
-  --soft:#9aa3b2; --line:#edeef2; --primary:#4f46e5;
+  --bg:#f7f8fa; --card:#ffffff; --ink:#0f172a; --muted:#64748b;
+  --soft:#94a3b8; --line:rgba(15,23,42,.08); --line-strong:rgba(15,23,42,.14);
+  --primary:#4f46e5; --primary-soft:rgba(79,70,229,.08);
 }
 html,body,.stApp,[class*="css"],input,textarea,button,select{
   font-family:'Estedad','EstedadLatin',system-ui,sans-serif !important;
   direction:rtl !important;
 }
-.stApp{background:
-   radial-gradient(1200px 500px at 85% -10%, #eef0ff 0%, rgba(238,240,255,0) 55%),
-   radial-gradient(1000px 450px at 0% 0%, #eafff6 0%, rgba(234,255,246,0) 50%),
-   var(--bg) !important;
+.stApp{background:var(--bg) !important;}
+[data-testid="stSidebar"]{
+  background:#ffffff !important;
+  border-left:1px solid var(--line) !important;
 }
+[data-testid="stSidebar"] > div:first-child{padding-top:1.1rem !important;}
 #MainMenu,header,footer,[data-testid="stToolbar"],[data-testid="stDecoration"],
 [data-testid="stStatusWidget"],.stDeployButton{display:none !important;}
-.block-container{padding:1.3rem 2.4rem 4rem !important; max-width:1520px !important;}
+.block-container{padding:1.1rem 1.75rem 3.2rem !important; max-width:1480px !important;}
 
 /* ── top bar ── */
-.topbar-wrap{
-  display:flex;align-items:center;justify-content:space-between;
-  padding:.55rem 0 .45rem;
-}
-.topbar{display:flex;align-items:center;gap:.9rem;}
+.topbar{display:flex;align-items:center;justify-content:flex-start;gap:.75rem;width:100%;text-align:right;}
 .brand-logo{
-  width:44px;height:44px;border-radius:14px;flex:none;
-  background:linear-gradient(135deg,#4f46e5,#7c3aed);
-  display:flex;align-items:center;justify-content:center;font-size:1.4rem;
-  box-shadow:0 8px 20px rgba(79,70,229,.38);
+  width:38px;height:38px;border-radius:10px;flex:none;
+  background:#4f46e5;color:#ffffff;
+  display:flex;align-items:center;justify-content:center;
+  box-shadow:0 1px 2px rgba(15,23,42,.10), inset 0 1px 0 rgba(255,255,255,.16);
 }
-.brand-txt h1{font-size:1.32rem;font-weight:800;margin:0;line-height:1.15;color:var(--ink);
-  white-space:nowrap;}
-.brand-txt p{font-size:.76rem;color:var(--muted);margin:4px 0 0;font-weight:500;}
-.brand-title-row{display:flex;align-items:center;gap:10px;}
-/* mode badge */
-.flag{
-  display:inline-flex;align-items:center;gap:5px;font-size:.73rem;font-weight:700;
-  padding:5px 12px;border-radius:999px;white-space:nowrap;letter-spacing:.2px;
+.brand-txt{flex:1;min-width:0;text-align:right;}
+.brand-title{
+  font-size:1.15rem;font-weight:700;margin:0;padding:0;line-height:1.25;
+  text-align:right;color:var(--ink);letter-spacing:-.02em;white-space:nowrap;
 }
-.flag.demo{color:#9a3412;background:#fff1e6;border:1px solid #ffd9b8;}
-.flag.live{color:#136c34;background:#e7f9ee;border:1px solid #b6ecc8;}
-/* toggle label fix */
-.stToggle label p{font-size:.78rem !important;font-weight:600 !important;color:var(--muted) !important;}
-[data-testid="stToggle"]{gap:8px !important;}
-.app-divider{border:none;border-top:1px solid var(--line);margin:.7rem 0 1.2rem;}
+.brand-meta{
+  display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-top:3px;
+}
+.brand-sub{font-size:.73rem;color:var(--muted);font-weight:500;}
+.mode-chip{
+  display:inline-flex;align-items:center;gap:5px;font-size:.69rem;font-weight:600;
+  padding:2px 9px;border-radius:999px;white-space:nowrap;line-height:1.45;
+}
+.mode-chip.demo{color:#92400e;background:#fffbeb;border:1px solid #fde68a;}
+.mode-chip.live{color:#166534;background:#f0fdf4;border:1px solid #bbf7d0;}
+.mode-dot{width:6px;height:6px;border-radius:999px;flex:none;}
+.mode-chip.demo .mode-dot{background:#d97706;}
+.mode-chip.live .mode-dot{background:#16a34a;}
+.app-divider{border:none;border-top:1px solid var(--line);margin:.7rem 0 .85rem;}
 
-/* ── alert box ── */
-.alert-danger{
-  background:#fff1f2;border:1px solid #fecdd3;border-radius:16px;
-  padding:.9rem 1.2rem;color:#be123c;font-size:.86rem;font-weight:700;
-  display:flex;align-items:center;gap:10px;margin-bottom:1rem;
+/* ── alert & info callouts ── */
+.alert-danger,.alert-warn{
+  border-radius:10px;padding:.72rem 1rem;font-size:.82rem;font-weight:500;
+  display:flex;align-items:center;gap:9px;margin-bottom:.9rem;line-height:1.6;
 }
-.alert-warn{
-  background:#fffbeb;border:1px solid #fde68a;border-radius:16px;
-  padding:.9rem 1.2rem;color:#b45309;font-size:.86rem;font-weight:700;
-  display:flex;align-items:center;gap:10px;margin-bottom:1rem;
+.alert-danger{background:#fef2f2;border:1px solid #fecaca;color:#991b1b;}
+.alert-warn{background:#fffbeb;border:1px solid #fde68a;color:#92400e;}
+.alert-danger b,.alert-warn b{font-weight:700;}
+.alert-ic{flex:none;display:inline-flex;align-items:center;}
+
+.infobox{
+  background:#ffffff;border:1px solid var(--line);border-right:3px solid var(--primary);
+  border-radius:10px;padding:.9rem 1.1rem;font-size:.82rem;color:#334155;
+  line-height:1.95;margin-bottom:1rem;direction:rtl;text-align:right;
+  box-shadow:0 1px 2px rgba(15,23,42,.02);
 }
-/* download button style */
+.infobox-title{
+  display:flex;align-items:center;gap:7px;font-weight:700;color:var(--ink);
+  font-size:.84rem;margin-bottom:.3rem;
+}
+.infobox b{color:var(--ink);font-weight:700;}
+
+/* ── page subtitle ── */
+.page-sub{
+  color:var(--muted);font-size:.82rem;margin:.1rem 0 .95rem;
+  font-weight:500;line-height:1.6;
+}
+
+/* ── download button ── */
 [data-testid="stDownloadButton"] button{
-  font-size:.78rem !important;padding:5px 14px !important;border-radius:10px !important;
+  font-size:.74rem !important;padding:4px 12px !important;border-radius:8px !important;
   border:1px solid var(--line) !important;background:var(--card) !important;
-  color:var(--muted) !important;font-weight:600 !important;
-  transition:all .15s ease !important;
+  color:#475569 !important;font-weight:600 !important;min-height:32px !important;
+  box-shadow:0 1px 2px rgba(15,23,42,.02) !important;
+  transition:border-color .15s ease, color .15s ease !important;
 }
 [data-testid="stDownloadButton"] button:hover{
-  border-color:#4f46e5 !important;color:#4f46e5 !important;
+  border-color:var(--primary) !important;color:var(--primary) !important;
 }
-
-/* ── section label ── */
-.sec{font-size:.82rem;font-weight:700;color:var(--soft);letter-spacing:.4px;
-     margin:.4rem 0 .7rem;display:flex;align-items:center;gap:7px;}
 
 /* ── KPI grid ── */
-.kpi-grid{display:grid;grid-template-columns:repeat(6,1fr);gap:15px;margin-bottom:1.6rem;}
+.kpi-grid{display:grid;grid-template-columns:repeat(6,minmax(0,1fr));gap:12px;margin-bottom:1rem;}
 .kpi{
-  position:relative;overflow:hidden;background:var(--card);
-  border:1px solid var(--line);border-radius:18px;padding:1.15rem 1.15rem 1.05rem;
-  box-shadow:0 1px 2px rgba(11,18,32,.04);
-  transition:transform .2s cubic-bezier(.2,.7,.3,1), box-shadow .2s ease;
+  display:flex;flex-direction:column;justify-content:space-between;height:100%;
+  background:var(--card);border:1px solid var(--line);border-radius:12px;
+  padding:.88rem .95rem .82rem;box-shadow:0 1px 2px rgba(15,23,42,.03);
+  transition:border-color .15s ease, box-shadow .15s ease;min-width:0;
 }
-.kpi:hover{transform:translateY(-4px);box-shadow:0 16px 34px rgba(11,18,32,.1);}
-.kpi-accent{position:absolute;top:0;right:0;left:0;height:3px;}
-.kpi-head{display:flex;align-items:center;justify-content:space-between;margin-bottom:.9rem;}
+.kpi:hover{border-color:var(--line-strong);box-shadow:0 4px 12px rgba(15,23,42,.05);}
+.kpi-head{display:flex;align-items:center;justify-content:space-between;gap:6px;margin-bottom:.62rem;}
+.kpi-lbl{
+  font-size:.71rem;color:var(--muted);font-weight:600;
+  white-space:nowrap;overflow:hidden;text-overflow:ellipsis;
+}
 .kpi-ic{
-  width:42px;height:42px;border-radius:13px;display:flex;align-items:center;
-  justify-content:center;font-size:1.2rem;color:#fff;
+  width:26px;height:26px;border-radius:7px;flex:none;
+  display:inline-flex;align-items:center;justify-content:center;
+  border:1px solid rgba(15,23,42,.05);
 }
-.kpi-trend{font-size:.7rem;font-weight:800;padding:4px 10px;border-radius:999px;white-space:nowrap;}
-.kpi-trend.up{color:#15803d;background:#dcfce7;}
-.kpi-trend.down{color:#be123c;background:#ffe4e6;}
-.kpi-trend.flat{color:#64748b;background:#f1f5f9;}
-.kpi-val{font-size:1.62rem;font-weight:800;line-height:1.05;letter-spacing:-.5px;color:var(--ink);}
-.kpi-lbl{font-size:.77rem;color:var(--muted);margin-top:.4rem;font-weight:600;}
+.kpi-body{margin-bottom:.2rem;}
+.kpi-val{
+  font-size:1.48rem;font-weight:700;line-height:1.15;letter-spacing:-.02em;
+  color:var(--ink);font-variant-numeric:tabular-nums;
+  direction:rtl !important;unicode-bidi:plaintext;text-align:right;white-space:nowrap;
+}
+.kpi-unit{
+  font-size:.7rem;font-weight:500;color:var(--muted);margin-top:3px;
+  min-height:1rem;line-height:1.25;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;
+}
+.kpi-foot{
+  display:flex;align-items:flex-end;justify-content:space-between;gap:8px;
+  margin-top:.5rem;min-height:24px;
+}
+.kpi-foot:empty{display:none;min-height:0;margin-top:0;}
+.kpi-spark{flex:1;min-width:0;height:22px;display:flex;align-items:flex-end;}
+.kpi-trend{
+  font-size:.67rem;font-weight:600;padding:2px 7px;border-radius:999px;
+  white-space:nowrap;line-height:1.4;border:1px solid transparent;
+  font-variant-numeric:tabular-nums;flex:none;
+}
+.kpi-trend.up{color:#15803d;background:#f0fdf4;border-color:#bbf7d0;}
+.kpi-trend.down{color:#be123c;background:#fff1f2;border-color:#fecdd3;}
+.kpi-trend.flat{color:#64748b;background:#f8fafc;border-color:#e2e8f0;}
 
 /* ── cards (st.container border) ── */
 [data-testid="stVerticalBlockBorderWrapper"]{
-  background:var(--card)!important;border:1px solid var(--line)!important;
-  border-radius:20px!important;box-shadow:0 1px 2px rgba(11,18,32,.04)!important;
+  background:var(--card) !important;border:1px solid var(--line) !important;
+  border-radius:12px !important;box-shadow:0 1px 2px rgba(15,23,42,.03) !important;
 }
-.card-h{display:flex;align-items:baseline;justify-content:space-between;margin-bottom:.5rem;}
-.card-t{font-size:1rem;font-weight:700;color:var(--ink);display:flex;align-items:center;gap:8px;}
-.card-s{font-size:.72rem;color:var(--soft);font-weight:600;}
+.card-h{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  margin-bottom:.45rem;
+}
+.card-t{
+  font-size:.89rem;font-weight:700;color:var(--ink);
+  display:inline-flex;align-items:center;gap:7px;line-height:1.3;
+}
+.card-t-ic{color:var(--muted);display:inline-flex;align-items:center;flex:none;}
+.card-s{
+  font-size:.7rem;color:var(--soft);font-weight:500;white-space:nowrap;
+  overflow:hidden;text-overflow:ellipsis;
+}
 
-/* ── stat block ── */
-.stat{display:flex;align-items:baseline;gap:.45rem;margin-top:.2rem;}
-.stat b{font-size:1.95rem;font-weight:800;letter-spacing:-.5px;}
-.stat span{font-size:.85rem;color:var(--soft);font-weight:600;}
+/* ── mini stat rows ── */
+.mini-row{
+  display:flex;justify-content:space-between;align-items:baseline;gap:8px;
+  padding:.82rem 0;border-bottom:1px solid rgba(15,23,42,.06);
+}
+.mini-row:last-child{border-bottom:none;}
+.mini-lbl{color:var(--muted);font-size:.79rem;font-weight:500;}
+.mini-val{font-size:1.05rem;font-weight:700;font-variant-numeric:tabular-nums;white-space:nowrap;}
 
-/* ── recent orders table ── */
-.tbl{width:100%;border-collapse:collapse;font-size:.85rem;}
-.tbl th{text-align:right;color:var(--soft);font-weight:700;font-size:.74rem;
-        padding:.6rem .75rem;border-bottom:1px solid var(--line);}
-.tbl td{padding:.66rem .75rem;border-bottom:1px solid #f5f6f8;color:#334155;font-weight:600;
-        direction:rtl;}
-.tbl td.num{direction:rtl;unicode-bidi:plaintext;text-align:right;font-variant-numeric:tabular-nums;}
+/* ── tables ── */
+.tbl{width:100%;border-collapse:collapse;font-size:.82rem;}
+.tbl th{
+  text-align:right;color:var(--muted);font-weight:600;font-size:.71rem;
+  padding:.58rem .72rem;border-bottom:1px solid var(--line);white-space:nowrap;
+}
+.tbl td{
+  padding:.62rem .72rem;border-bottom:1px solid rgba(15,23,42,.045);
+  color:#334155;font-weight:500;direction:rtl;
+}
+.tbl td.num{
+  direction:rtl;unicode-bidi:plaintext;text-align:right;
+  font-variant-numeric:tabular-nums;white-space:nowrap;
+}
 .tbl tr:last-child td{border-bottom:none;}
-.tbl tr:hover td{background:#fafbff;}
-.pill{font-size:.72rem;font-weight:800;padding:4px 12px;border-radius:999px;
-      display:inline-block;direction:rtl;unicode-bidi:plaintext;}
-/* ── mixed Persian/number fix ── */
-.num-val{direction:ltr;display:inline-block;unicode-bidi:embed;}
-.kpi-val{direction:rtl !important;unicode-bidi:plaintext;text-align:right;}
+.tbl tr:hover td{background:#f8fafc;}
+.pill{
+  font-size:.69rem;font-weight:600;padding:3px 9px;border-radius:999px;
+  display:inline-block;direction:rtl;unicode-bidi:plaintext;white-space:nowrap;
+}
+.inline-dot{
+  display:inline-block;width:7px;height:7px;border-radius:999px;
+  margin-left:6px;vertical-align:middle;
+}
+.inline-dot.danger{background:#e11d48;}
 
 /* ── native widgets ── */
-div[data-baseweb="input"]>div,div[data-baseweb="select"]>div{border-radius:12px!important;}
-.stDateInput label{font-weight:700!important;color:#475569!important;font-size:.78rem!important;}
-[data-testid="stExpander"]{border:1px solid var(--line)!important;border-radius:16px!important;background:var(--card)!important;}
+div[data-baseweb="input"]>div,div[data-baseweb="select"]>div{
+  border-radius:9px !important;border-color:var(--line-strong) !important;
+}
+.stDateInput label,.stSelectbox label{
+  font-weight:600 !important;color:#475569 !important;font-size:.75rem !important;
+}
+[data-testid="stExpander"]{
+  border:1px solid var(--line) !important;border-radius:10px !important;
+  background:var(--card) !important;
+}
 div[role="radiogroup"]{gap:.3rem;}
-::-webkit-scrollbar{width:7px;height:7px;}
-::-webkit-scrollbar-thumb{background:#cdd2dc;border-radius:5px;}
-::-webkit-scrollbar-thumb:hover{background:#aeb5c2;}
+::-webkit-scrollbar{width:6px;height:6px;}
+::-webkit-scrollbar-thumb{background:#cbd5e1;border-radius:999px;}
+::-webkit-scrollbar-thumb:hover{background:#94a3b8;}
 
-/* ── segmented controls = nav + mode switch + date presets (one clean style) ── */
-div[data-testid="stButtonGroup"]{display:flex;gap:6px;flex-wrap:wrap;}
+/* ── segmented controls: calm Linear rail ── */
+div[data-testid="stButtonGroup"]{
+  display:inline-flex !important;align-items:center !important;gap:3px !important;
+  flex-wrap:wrap;background:rgba(15,23,42,.04) !important;
+  border:1px solid var(--line) !important;border-radius:10px !important;
+  padding:3px !important;width:auto !important;
+}
 div[data-testid="stButtonGroup"] button{
-  border-radius:11px !important;border:1px solid var(--line) !important;
-  background:var(--card) !important;color:var(--muted) !important;
-  font-weight:700 !important;font-size:.85rem !important;
-  padding:.44rem 1.05rem !important;transition:all .15s ease !important;
-  box-shadow:none !important;
+  border-radius:7px !important;border:1px solid transparent !important;
+  background:transparent !important;color:#475569 !important;
+  font-weight:600 !important;font-size:.78rem !important;
+  padding:.32rem .66rem !important;min-height:30px !important;line-height:1.25 !important;
+  box-shadow:none !important;white-space:nowrap !important;
+  transition:color .15s ease, background .15s ease, border-color .15s ease !important;
 }
 div[data-testid="stButtonGroup"] button:hover{
-  border-color:#c7d2fe !important;color:#4f46e5 !important;background:#f7f8ff !important;
+  color:var(--ink) !important;background:rgba(255,255,255,.55) !important;
 }
-/* active state — scoped with the SAME descendant depth so it beats the base rule */
 div[data-testid="stButtonGroup"] button[data-testid="stBaseButton-segmented_controlActive"]{
-  background:linear-gradient(135deg,#4f46e5,#6366f1) !important;
-  border-color:#4f46e5 !important;color:#fff !important;
-  box-shadow:0 8px 18px rgba(79,70,229,.30) !important;
+  background:#ffffff !important;border-color:rgba(15,23,42,.08) !important;
+  color:var(--primary) !important;font-weight:700 !important;
+  box-shadow:0 1px 2px rgba(15,23,42,.07) !important;
 }
 div[data-testid="stButtonGroup"] button[data-testid="stBaseButton-segmented_controlActive"]:hover{
-  background:linear-gradient(135deg,#4338ca,#4f46e5) !important;color:#fff !important;
+  background:#ffffff !important;color:var(--primary) !important;
 }
 
-/* ── native action buttons (refresh ↻) ── */
+/* ── single-row navigation bar (all 10 tabs on 1 horizontal row, full readable labels) ── */
+.st-key-nav,.st-key-nav > div{width:100% !important;max-width:100% !important;}
+.st-key-nav div[data-testid="stButtonGroup"]{
+  display:flex !important;flex-direction:row !important;flex-wrap:nowrap !important;
+  width:fit-content !important;max-width:100% !important;
+  justify-content:flex-start !important;align-items:center !important;
+  overflow-x:auto !important;scrollbar-width:none !important;gap:3px !important;
+  padding:3px !important;margin-bottom:.35rem !important;
+}
+.st-key-nav div[data-testid="stButtonGroup"]::-webkit-scrollbar{display:none;}
+.st-key-nav div[data-testid="stButtonGroup"] > div{
+  display:flex !important;flex-direction:row !important;flex-wrap:nowrap !important;gap:3px !important;
+}
+.st-key-nav div[data-testid="stButtonGroup"] button{
+  flex:0 0 auto !important;width:auto !important;min-width:fit-content !important;
+  font-size:.77rem !important;padding:.34rem .74rem !important;
+  min-height:32px !important;white-space:nowrap !important;justify-content:center !important;
+}
+
+/* ── mode switcher compact rail ── */
+.st-key-mode{display:flex !important;justify-content:flex-end !important;}
+.st-key-mode div[data-testid="stButtonGroup"]{
+  display:inline-flex !important;flex-direction:row !important;flex-wrap:nowrap !important;
+  width:max-content !important;
+}
+.st-key-mode div[data-testid="stButtonGroup"] button{
+  flex:0 0 auto !important;width:auto !important;min-width:fit-content !important;
+  font-size:.74rem !important;padding:.28rem .68rem !important;min-height:28px !important;
+  white-space:nowrap !important;
+}
+
+/* ── native action button (refresh) ── */
 [data-testid="stButton"] button{
-  border-radius:11px !important;border:1px solid var(--line) !important;
-  background:var(--card) !important;color:var(--muted) !important;
-  font-weight:800 !important;font-size:1.05rem !important;
-  box-shadow:0 1px 2px rgba(11,18,32,.04) !important;
-  transition:all .15s ease !important;min-height:40px !important;
+  border-radius:9px !important;border:1px solid var(--line) !important;
+  background:var(--card) !important;color:#475569 !important;
+  font-weight:600 !important;font-size:.82rem !important;
+  box-shadow:0 1px 2px rgba(15,23,42,.02) !important;
+  transition:border-color .15s ease, color .15s ease !important;
+  min-height:36px !important;padding:.25rem .65rem !important;
 }
 [data-testid="stButton"] button:hover{
-  border-color:#4f46e5 !important;color:#4f46e5 !important;
-  box-shadow:0 6px 16px rgba(79,70,229,.16) !important;transform:translateY(-1px);
+  border-color:var(--primary) !important;color:var(--primary) !important;
 }
 
-/* ── CRITICAL: force Plotly charts LTR so axis tick labels are not clipped ── */
+/* ── CRITICAL: keep Plotly containers LTR so axis tick labels render properly ── */
 [data-testid="stPlotlyChart"], [data-testid="stPlotlyChart"] *,
 .js-plotly-plot, .js-plotly-plot *, .plot-container, .plot-container *{
   direction:ltr !important;
 }
 
-/* ── info box ── */
-.infobox{background:#f3f5ff;border:1px solid #e0e7ff;border-radius:16px;
-  padding:1rem 1.2rem;font-size:.86rem;color:#3730a3;line-height:2;margin-bottom:1.1rem;
-  direction:rtl;text-align:right;}
-.infobox b{color:#1e1b4b;}
-
-/* ── segment guide: header & rows share ONE grid so columns align ── */
+/* ── segment guide ── */
 .guide-tbl{direction:rtl;width:100%;}
 .guide-head,.guide-row{
   display:grid;
-  grid-template-columns:18px minmax(120px,150px) minmax(0,1fr) minmax(220px,300px);
+  grid-template-columns:14px minmax(115px,140px) minmax(0,1fr) minmax(220px,300px);
   gap:14px;align-items:center;
 }
 .guide-head{
-  padding:.45rem .5rem .55rem;border-bottom:2px solid #e9eaef;
-  font-size:.73rem;font-weight:700;color:#9aa3b2;letter-spacing:.2px;
+  padding:.42rem .5rem .52rem;border-bottom:1px solid var(--line);
+  font-size:.71rem;font-weight:600;color:var(--muted);
 }
 .guide-head span{text-align:right;}
-.guide-row{padding:.7rem .5rem;border-bottom:1px solid #f3f4f7;}
+.guide-row{padding:.65rem .5rem;border-bottom:1px solid rgba(15,23,42,.045);}
 .guide-row:last-child{border-bottom:none;}
-.guide-row:hover{background:#fafbff;border-radius:10px;}
-.guide-dot{width:13px;height:13px;border-radius:5px;}
-.guide-name{font-weight:800;font-size:.88rem;color:#0b1220;text-align:right;}
-.guide-mean{color:#6b7280;font-size:.81rem;line-height:1.65;text-align:right;}
-.guide-act{color:#1e293b;font-size:.81rem;font-weight:600;line-height:1.65;text-align:right;
+.guide-row:hover{background:#f8fafc;border-radius:8px;}
+.guide-dot{width:10px;height:10px;border-radius:3px;}
+.guide-name{font-weight:700;font-size:.82rem;color:var(--ink);text-align:right;}
+.guide-mean{color:var(--muted);font-size:.78rem;line-height:1.6;text-align:right;}
+.guide-act{color:#334155;font-size:.78rem;font-weight:500;line-height:1.6;text-align:right;
   unicode-bidi:plaintext;}
 
-/* ── conversion funnel (HTML — stable, no reflow) ── */
-.funnel{direction:rtl;padding:.45rem .15rem .2rem;}
+/* ── conversion funnel ── */
+.funnel{direction:rtl;padding:.65rem .1rem .55rem;}
 .fn-stage{margin-bottom:.1rem;}
 .fn-row{display:flex;align-items:center;justify-content:space-between;margin-bottom:7px;gap:10px;}
-.fn-label{font-weight:800;font-size:.9rem;color:#0b1220;display:flex;align-items:center;gap:8px;}
-.fn-dot{width:11px;height:11px;border-radius:4px;flex:none;}
-.fn-vals{display:inline-flex;align-items:baseline;gap:8px;font-size:.78rem;
-  color:#94a3b8;font-weight:700;white-space:nowrap;}
-.fn-vals b{color:#0b1220;font-size:1.02rem;}
-.fn-pct{color:#94a3b8;}
-.fn-track{height:30px;background:#f1f2f6;border-radius:9px;overflow:hidden;}
-.fn-fill{height:100%;border-radius:9px;min-width:6px;transition:width .4s ease;}
-.fn-drop{display:flex;align-items:center;gap:7px;justify-content:center;
-  font-size:.75rem;color:#94a3b8;font-weight:700;padding:7px 0;}
-.fn-drop b{color:#4f46e5;font-size:.86rem;}
-.fn-drop .ar{color:#cbd5e1;font-size:1rem;line-height:1;}
+.fn-label{font-weight:600;font-size:.82rem;color:var(--ink);display:flex;align-items:center;gap:7px;}
+.fn-dot{width:9px;height:9px;border-radius:3px;flex:none;}
+.fn-vals{
+  display:inline-flex;align-items:baseline;gap:7px;font-size:.73rem;
+  color:var(--muted);font-weight:500;white-space:nowrap;font-variant-numeric:tabular-nums;
+}
+.fn-vals b{color:var(--ink);font-size:.92rem;font-weight:700;}
+.fn-pct{color:var(--soft);}
+.fn-track{height:28px;background:#f1f5f9;border-radius:7px;overflow:hidden;}
+.fn-fill{height:100%;border-radius:7px;min-width:6px;transition:width .35s ease;}
+.fn-drop{
+  display:flex;align-items:center;gap:6px;justify-content:center;
+  font-size:.72rem;color:var(--muted);font-weight:500;padding:11px 0;
+}
+.fn-drop b{color:var(--primary);font-size:.79rem;font-weight:700;}
+.fn-drop .ar{color:#cbd5e1;font-size:.8rem;line-height:1;}
+
+/* ── responsive safeguard for narrow screens ── */
+@media (max-width:1100px){
+  .kpi-grid{grid-template-columns:repeat(3,minmax(0,1fr)) !important;}
+}
 </style>
 """, unsafe_allow_html=True)
 
@@ -303,16 +414,130 @@ def _safe_text(val, default: str = "—") -> str:
     return s if s.strip() != "" else default
 
 
-def kpi_html(icon, grad, shadow, value, label, trend, spark="") -> str:
+# Monochrome Lucide-style inline SVG icon set (24×24 stroke grid)
+_ICON_PATHS = {
+    "zap": '<polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/>',
+    "wallet": '<path d="M19 7V4a1 1 0 0 0-1-1H5a2 2 0 0 0 0 4h15a1 1 0 0 1 1 1v4h-3a2 2 0 0 0 0 4h3a1 1 0 0 0 1-1v-2a1 1 0 0 0-1-1"/><path d="M3 5v14a2 2 0 0 0 2 2h15a1 1 0 0 0 1-1v-4"/>',
+    "package": '<path d="m7.5 4.27 9 5.15"/><path d="M21 8a2 2 0 0 0-1-1.73l-7-4a2 2 0 0 0-2 0l-7 4A2 2 0 0 0 3 8v8a2 2 0 0 0 1 1.73l7 4a2 2 0 0 0 2 0l7-4A2 2 0 0 0 21 16Z"/><path d="m3.3 7 8.7 5 8.7-5"/><path d="M12 22V12"/>',
+    "users": '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M22 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/>',
+    "user": '<path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/>',
+    "user_check": '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><polyline points="16 11 18 13 22 9"/>',
+    "user_x": '<path d="M16 21v-2a4 4 0 0 0-4-4H6a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><line x1="17" y1="8" x2="22" y2="13"/><line x1="22" y1="8" x2="17" y2="13"/>',
+    "trending_up": '<polyline points="22 7 13.5 15.5 8.5 10.5 2 17"/><polyline points="16 7 22 7 22 13"/>',
+    "trending_down": '<polyline points="22 17 13.5 8.5 8.5 13.5 2 7"/><polyline points="16 17 22 17 22 11"/>',
+    "alert_triangle": '<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"/><line x1="12" y1="9" x2="12" y2="13"/><line x1="12" y1="17" x2="12.01" y2="17"/>',
+    "ban": '<circle cx="12" cy="12" r="10"/><line x1="4.93" y1="4.93" x2="19.07" y2="19.07"/>',
+    "receipt": '<path d="M4 2v20l2-1 2 1 2-1 2 1 2-1 2 1 2-1 2 1V2l-2 1-2-1-2 1-2-1-2 1-2-1-2 1Z"/><path d="M14 8H8"/><path d="M16 12H8"/><path d="M13 16H8"/>',
+    "calendar": '<rect x="3" y="4" width="18" height="18" rx="2"/><line x1="16" y1="2" x2="16" y2="6"/><line x1="8" y1="2" x2="8" y2="6"/><line x1="3" y1="10" x2="21" y2="10"/>',
+    "target": '<circle cx="12" cy="12" r="10"/><circle cx="12" cy="12" r="6"/><circle cx="12" cy="12" r="2"/>',
+    "award": '<circle cx="12" cy="8" r="6"/><path d="M15.477 12.89 17 22l-5-3-5 3 1.523-9.11"/>',
+    "bar_chart": '<line x1="12" y1="20" x2="12" y2="10"/><line x1="18" y1="20" x2="18" y2="4"/><line x1="6" y1="20" x2="6" y2="16"/>',
+    "pie_chart": '<path d="M21.21 15.89A10 10 0 1 1 8 2.83"/><path d="M22 12A10 10 0 0 0 12 2v10Z"/>',
+    "list": '<line x1="8" y1="6" x2="21" y2="6"/><line x1="8" y1="12" x2="21" y2="12"/><line x1="8" y1="18" x2="21" y2="18"/><line x1="3" y1="6" x2="3.01" y2="6"/><line x1="3" y1="12" x2="3.01" y2="12"/><line x1="3" y1="18" x2="3.01" y2="18"/>',
+    "activity": '<polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/>',
+    "arrow_down_left": '<line x1="17" y1="7" x2="7" y2="17"/><polyline points="17 17 7 17 7 7"/>',
+    "arrow_up_right": '<line x1="7" y1="17" x2="17" y2="7"/><polyline points="7 7 17 7 17 17"/>',
+    "briefcase": '<rect x="2" y="7" width="20" height="14" rx="2"/><path d="M16 21V5a2 2 0 0 0-2-2h-4a2 2 0 0 0-2 2v16"/>',
+    "lock": '<rect x="3" y="11" width="18" height="11" rx="2"/><path d="M7 11V7a5 5 0 0 1 10 0v4"/>',
+    "refresh": '<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/><path d="M16 16h5v5"/>',
+    "truck": '<path d="M14 18V6a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2v11a1 1 0 0 0 1 1h2"/><path d="M15 18H9"/><path d="M19 18h2a1 1 0 0 0 1-1v-3.65a1 1 0 0 0-.22-.624l-3.48-4.35A1 1 0 0 0 17.52 8H14"/><circle cx="17" cy="18" r="2"/><circle cx="7" cy="18" r="2"/>',
+    "check_circle": '<path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"/><polyline points="22 4 12 14.01 9 11.01"/>',
+    "clock": '<circle cx="12" cy="12" r="10"/><polyline points="12 6 12 12 16 14"/>',
+    "hourglass": '<path d="M5 22h14"/><path d="M5 2h14"/><path d="M17 22v-4.172a2 2 0 0 0-.586-1.414L12 12l-4.414 4.414A2 2 0 0 0 7 17.828V22"/><path d="M7 2v4.172a2 2 0 0 0 .586 1.414L12 12l4.414-4.414A2 2 0 0 0 17 6.172V2"/>',
+    "undo": '<path d="M9 14 4 9l5-5"/><path d="M4 9h10.5a5.5 5.5 0 0 1 5.5 5.5v0a5.5 5.5 0 0 1-5.5 5.5H11"/>',
+    "git_merge": '<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M6 21V9a9 9 0 0 0 9 9"/>',
+    "smartphone": '<rect x="5" y="2" width="14" height="20" rx="2"/><line x1="12" y1="18" x2="12.01" y2="18"/>',
+    "factory": '<path d="M2 20a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2V8l-7 5V8l-7 5V4a2 2 0 0 0-2-2H4a2 2 0 0 0-2 2Z"/><path d="M17 18h1"/><path d="M12 18h1"/><path d="M7 18h1"/>',
+    "coins": '<circle cx="8" cy="8" r="6"/><path d="M18.09 10.37A6 6 0 1 1 10.34 18"/><path d="M7 6h1v4"/>',
+    "layers": '<polygon points="12 2 2 7 12 12 22 7 12 2"/><polyline points="2 17 12 22 22 17"/><polyline points="2 12 12 17 22 12"/>',
+    "search": '<circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/>',
+    "shopping_cart": '<circle cx="8" cy="21" r="1"/><circle cx="19" cy="21" r="1"/><path d="M2.05 2.05h2l2.66 12.42a2 2 0 0 0 2 1.58h9.78a2 2 0 0 0 1.95-1.57l1.65-7.43H5.12"/>',
+    "flame": '<path d="M8.5 14.5A2.5 2.5 0 0 0 11 12c0-1.38-.5-2-1-3-1.072-2.143-.224-4.054 2-6 .5 2.5 2 4.9 4 6.5 2 1.6 3 3.5 3 5.5a7 7 0 1 1-14 0c0-1.153.433-2.294 1-3a2.5 2.5 0 0 0 2.5 2.5z"/>',
+    "book_open": '<path d="M2 3h6a4 4 0 0 1 4 4v14a3 3 0 0 0-3-3H2z"/><path d="M22 3h-6a4 4 0 0 0-4 4v14a3 3 0 0 1 3-3h7z"/>',
+    "map": '<polygon points="3 6 9 3 15 6 21 3 21 18 15 21 9 18 3 21"/><line x1="9" y1="3" x2="9" y2="18"/><line x1="15" y1="6" x2="15" y2="21"/>',
+    "moon": '<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z"/>',
+    "inbox": '<polyline points="22 12 16 12 14 15 10 15 8 12 2 12"/><path d="M5.45 5.11 2 12v6a2 2 0 0 0 2 2h16a2 2 0 0 0 2-2v-6l-3.45-6.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/>',
+    "filter": '<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>',
+}
+
+# Accent tokens for refined subtle KPI badges (color, soft tint bg)
+KPI_TONES = {
+    "indigo": ("#4f46e5", "rgba(79,70,229,.08)"),
+    "green":  ("#059669", "rgba(5,150,105,.08)"),
+    "cyan":   ("#0284c7", "rgba(2,132,199,.08)"),
+    "violet": ("#7c3aed", "rgba(124,58,237,.08)"),
+    "rose":   ("#e11d48", "rgba(225,29,72,.08)"),
+    "amber":  ("#d97706", "rgba(217,119,6,.09)"),
+    "slate":  ("#475569", "rgba(71,85,105,.08)"),
+}
+
+
+def svg_icon(name: str, size: int = 16, color: str = "currentColor", sw: float = 1.8) -> str:
+    body = _ICON_PATHS.get(name, _ICON_PATHS["bar_chart"])
     return (
-        f'<div class="kpi"><div class="kpi-accent" style="background:{grad}"></div>'
-        f'<div class="kpi-head">'
-        f'<div class="kpi-ic" style="background:{grad};box-shadow:0 8px 18px {shadow}">{icon}</div>'
-        f'{trend_html(trend)}</div>'
-        f'<div class="kpi-val">{value}</div>'
-        f'<div class="kpi-lbl">{label}</div>'
-        f'{spark}</div>'
+        f'<svg xmlns="http://www.w3.org/2000/svg" width="{size}" height="{size}" '
+        f'viewBox="0 0 24 24" fill="none" stroke="{color}" stroke-width="{sw}" '
+        f'stroke-linecap="round" stroke-linejoin="round" style="display:block;flex:none">'
+        f'{body}</svg>'
     )
+
+
+def alert_box(kind: str, icon: str, html_body: str) -> None:
+    color = "#b91c1c" if kind == "danger" else "#b45309"
+    st.markdown(
+        f'<div class="alert-{kind}">'
+        f'<span class="alert-ic">{svg_icon(icon, 16, color)}</span>'
+        f'<span>{html_body}</span></div>',
+        unsafe_allow_html=True,
+    )
+
+
+def info_box(icon: str, title: str, html_body: str) -> None:
+    st.markdown(
+        f'<div class="infobox">'
+        f'<div class="infobox-title">{svg_icon(icon, 15, "#4f46e5")}<span>{title}</span></div>'
+        f'{html_body}</div>',
+        unsafe_allow_html=True,
+    )
+
+
+def mini_row(label: str, value: str, color: str = "#0f172a") -> None:
+    st.markdown(
+        '<div class="mini-row">'
+        f'<span class="mini-lbl">{label}</span>'
+        f'<span class="mini-val" style="color:{color}">{value}</span></div>',
+        unsafe_allow_html=True,
+    )
+
+
+def kpi_html(icon: str, tone: str, value: str, label: str, trend=None,
+             spark: str = "", unit: str = "", show_foot: bool = False) -> str:
+    fg, bg = KPI_TONES.get(tone, KPI_TONES["indigo"])
+    foot = ""
+    if trend is not None or spark or show_foot:
+        tr = trend_html(trend) if (trend is not None or show_foot) else ""
+        sp = f'<div class="kpi-spark">{spark}</div>' if spark else ""
+        foot = f"{tr}{sp}"
+    unit_html = f'<div class="kpi-unit">{unit}</div>' if unit else ""
+    return (
+        f'<div class="kpi">'
+        f'<div class="kpi-head">'
+        f'<span class="kpi-lbl">{label}</span>'
+        f'<span class="kpi-ic" style="background:{bg}">{svg_icon(icon, 14, fg)}</span>'
+        f'</div>'
+        f'<div class="kpi-body">'
+        f'<div class="kpi-val">{value}</div>'
+        f'{unit_html}'
+        f'</div>'
+        f'<div class="kpi-foot">{foot}</div>'
+        f'</div>'
+    )
+
+
+def kpi_money_html(icon: str, tone: str, rial, label: str, trend=None,
+                   spark: str = "", show_foot: bool = False) -> str:
+    num, unit = split_money(rial)
+    return kpi_html(icon, tone, num, label, trend=trend, spark=spark, unit=unit, show_foot=show_foot)
 
 
 # order status → (label, fg, bg) — full lifecycle per Order::STATUS_* constants
@@ -376,38 +601,81 @@ def fa_axis(fig, vmax, axis="y", allow_neg=False):
     return fig
 
 
-def style_fig(fig, h=240, legend=False, lm=60, bm=48, tm=16):
-    # حاشیهٔ صریح: automargin با فونت سفارشی + RTL برچسب محور را می‌بُرد
-    # (lm = حاشیهٔ چپ برای محور عمودی؛ برای نمودار میله‌ای افقی بزرگ‌تر می‌شود)
+def style_fig(fig, h=240, legend=False, lm=52, bm=52, tm=14, rm=22):
     fig.update_layout(
         paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
-        font=dict(family=FONT, color="#6b7280", size=12),
-        margin=dict(l=lm, r=18, t=tm, b=bm), height=h, showlegend=legend,
-        hoverlabel=dict(bgcolor="#0b1220", font=dict(color="#fff", family=FONT), bordercolor="#0b1220"),
-        legend=dict(bgcolor="rgba(0,0,0,0)", font=dict(color="#6b7280", size=11)),
+        font=dict(family=FONT, color="#64748b", size=11),
+        margin=dict(l=lm, r=rm, t=tm, b=bm), height=h, showlegend=legend,
+        hoverlabel=dict(bgcolor="#0f172a", font=dict(color="#ffffff", family=FONT, size=11), bordercolor="#0f172a"),
+        legend=dict(bgcolor="rgba(0,0,0,0)", font=dict(color="#475569", size=10.5)),
     )
-    fig.update_xaxes(automargin=False, gridcolor="#f1f2f6", linecolor="#e9eaef",
-                     zeroline=False, tickfont=dict(family=FONT, size=11))
-    fig.update_yaxes(automargin=False, gridcolor="#f1f2f6", linecolor="#e9eaef",
-                     zeroline=False, tickfont=dict(family=FONT, size=11))
+    fig.update_xaxes(
+        automargin=True, gridcolor="rgba(15,23,42,.05)", linecolor="rgba(15,23,42,.10)",
+        zeroline=False, tickfont=dict(family=FONT, size=10.5, color="#64748b"),
+        ticks="outside", ticklen=5, tickcolor="rgba(0,0,0,0)",
+    )
+    fig.update_yaxes(
+        automargin=True, gridcolor="rgba(15,23,42,.06)", linecolor="rgba(15,23,42,.08)",
+        zeroline=False, tickfont=dict(family=FONT, size=10.5, color="#64748b"),
+        ticks="outside", ticklen=6, tickcolor="rgba(0,0,0,0)",
+    )
     return fig
 
 
-def card_title(title, sub=""):
+def donut_fig(labels, values, colors, center_top="", center_sub="", h=250,
+              unit_label="مورد", legend=True, bm=54):
+    """Clip-proof executive donut: inside-only labels >= 5%, horizontal legend below."""
+    vals = [max(to_float(v), 0.0) for v in values]
+    total = sum(vals) or 1.0
+    txt = [f"{fa(round(v / total * 100.0, 1))}٪" if (v / total * 100.0) >= 5.0 else "" for v in vals]
+    fig = go.Figure(go.Pie(
+        labels=list(labels), values=vals, hole=.64, sort=False, direction="clockwise",
+        marker=dict(colors=list(colors), line=dict(color="#ffffff", width=2)),
+        text=txt, textinfo="text", textposition="inside", insidetextorientation="horizontal",
+        textfont=dict(family=FONT, size=10, color="#ffffff"),
+        hovertemplate=f"<b>%{{label}}</b><br>%{{value:,.0f}} {unit_label} (%{{percent:.1%}})<extra></extra>",
+    ))
+    if center_top:
+        ann_html = f"<b style='font-size:17px;color:#0f172a'>{center_top}</b>"
+        if center_sub:
+            ann_html += f"<br><span style='font-size:10px;color:#64748b'>{center_sub}</span>"
+        fig.update_layout(annotations=[dict(
+            text=ann_html, x=.5, y=.5, showarrow=False, align="center",
+            font=dict(family=FONT),
+        )])
+    fig.update_layout(
+        paper_bgcolor="rgba(0,0,0,0)", plot_bgcolor="rgba(0,0,0,0)",
+        font=dict(family=FONT, color="#64748b", size=11),
+        height=h, showlegend=legend,
+        margin=dict(l=8, r=8, t=12, b=bm if legend else 12),
+        hoverlabel=dict(bgcolor="#0f172a", font=dict(color="#ffffff", family=FONT, size=11), bordercolor="#0f172a"),
+        legend=dict(
+            orientation="h", x=.5, xanchor="center", y=-.04, yanchor="top",
+            bgcolor="rgba(0,0,0,0)", font=dict(family=FONT, color="#475569", size=10),
+            itemwidth=30, tracegroupgap=2,
+        ),
+    )
+    return fig
+
+
+def card_title(title, sub="", icon=""):
+    ic = f'<span class="card-t-ic">{svg_icon(icon, 15, "#64748b")}</span>' if icon else ""
     st.markdown(
-        f'<div class="card-h"><span class="card-t">{title}</span>'
+        f'<div class="card-h"><span class="card-t">{ic}<span>{title}</span></span>'
         f'<span class="card-s">{sub}</span></div>',
         unsafe_allow_html=True,
     )
 
 
-def empty_state(msg, icon="📭"):
-    """حالت خالیِ برندشده و یکدست — جایگزین st.info/st.warningِ خام برای «داده‌ای نیست»."""
+def empty_state(msg, icon="inbox"):
+    """حالت خالیِ برندشده و یکدست با آیکون تک‌رنگ."""
     st.markdown(
-        '<div style="text-align:center;padding:2rem 1rem 2.2rem">'
-        f'<div style="font-size:2.1rem;line-height:1;opacity:.5;margin-bottom:.55rem">{icon}</div>'
-        '<div style="font-size:.85rem;font-weight:600;color:#9aa3b2;direction:rtl;'
-        f'line-height:1.9;max-width:32rem;margin:0 auto">{msg}</div></div>',
+        '<div style="text-align:center;padding:2rem 1rem 2.1rem">'
+        f'<div style="display:inline-flex;align-items:center;justify-content:center;'
+        f'width:40px;height:40px;border-radius:10px;background:#f1f5f9;margin-bottom:.65rem">'
+        f'{svg_icon(icon, 18, "#94a3b8")}</div>'
+        '<div style="font-size:.82rem;font-weight:500;color:#64748b;direction:rtl;'
+        f'line-height:1.8;max-width:30rem;margin:0 auto">{msg}</div></div>',
         unsafe_allow_html=True,
     )
 
@@ -531,14 +799,27 @@ def demo_dashboard(start: date, end: date) -> dict:
     trend = np.linspace(0.82, 1.3, n)
     weekly = 1 + 0.17 * np.sin(np.arange(n) * 2 * np.pi / 7)
     noise = r.normal(1, 0.1, n)
-    rev_rial = (560_000_000 * trend * weekly * noise).clip(min=40_000_000)
-    ord_daily = (rev_rial / r.normal(8_500_000, 6e5, n)).round().clip(min=1)
-    rev_series = pd.DataFrame({"d": days, "total": rev_rial.round(), "orders": ord_daily})
+    target_rev = (560_000_000 * trend * weekly * noise).clip(min=40_000_000)
+    daily_aov = r.normal(8_500_000, 6e5, n).clip(min=4_500_000)
+    ord_daily = np.rint(target_rev / daily_aov).clip(min=1).astype(np.int64)
+    # exact integer Rial totals consistent with daily order counts
+    rev_rial = (np.rint((ord_daily * daily_aov) / 100_000.0) * 100_000).astype(np.int64)
+    rev_series = pd.DataFrame({"d": days, "total": rev_rial, "orders": ord_daily})
 
-    total_rev = int(rev_rial.sum())
-    total_orders = int(ord_daily.sum())
+    total_rev = int(rev_series["total"].sum())
+    total_orders = int(rev_series["orders"].sum())
+    aov = int(round(total_rev / max(total_orders, 1)))
 
-    customers, churned = 1247, 318
+    # 7 live RFM segments — total_customers == active + churned == sum(rfm["count"])
+    rfm = pd.DataFrame({
+        "segment": [
+            "قهرمانان", "وفادار", "مستعد وفاداری", "تازه‌وارد",
+            "در معرض ریزش", "خواب‌رفته", "ازدست‌رفته",
+        ],
+        "count": [168, 251, 134, 62, 173, 141, 318],
+    })
+    customers = int(rfm["count"].sum())
+    churned = int(rfm.loc[rfm["segment"] == "ازدست‌رفته", "count"].iloc[0])
     active = customers - churned
 
     kpis = {
@@ -550,15 +831,10 @@ def demo_dashboard(start: date, end: date) -> dict:
         "churn_rate": (round(churned / customers * 100, 1), -1.4),
     }
 
-    funnel = {"searches": 12480, "carts": 3420, "orders": 905}
-
-    rfm = pd.DataFrame({
-        "segment": [
-            "قهرمانان", "وفادار", "مستعد وفاداری", "تازه‌وارد",
-            "در معرض ریزش", "خواب‌رفته", "ازدست‌رفته",
-        ],
-        "count": [168, 251, 134, 62, 173, 141, 318],
-    })
+    # Coherent B2B conversion funnel: searches > carts > orders == completed_orders
+    carts = max(total_orders + 1, int(round(total_orders / 0.285)))
+    searches = max(carts + 1, int(round(carts / 0.26)))
+    funnel = {"searches": searches, "carts": carts, "orders": total_orders}
 
     tp = _rng(3)
     top = pd.DataFrame({
@@ -566,17 +842,30 @@ def demo_dashboard(start: date, end: date) -> dict:
         "وزن": tp.integers(420, 1850, 6) * 1000,          # کیلوگرم، مثل order_items.weight
     }).sort_values("وزن", ascending=False).reset_index(drop=True)
 
-    # فقط وضعیت‌های زنده‌ی `Order::STATUS_*` — `completed` و `pending` در
-    # بازطراحی حذف شدند (مهاجرت remap_deleted_order_statuses).
+    # فقط وضعیت‌های زنده‌ی `Order::STATUS_*` — `delivered` برابر سفارش تکمیل‌شده است
+    # تا مجموع دونات («کل سفارش‌ها») همیشه >= سفارش تکمیل‌شده بماند.
     order_status = pd.DataFrame({
         "status": ["delivered", "shipped", "processing", "partially_delivered",
                    "reserved", "awaiting_weight_correction", "returned_to_origin", "cancelled"],
-        "count":  [905, 142, 88, 37, 64, 21, 9, 51],
+        "count": [
+            total_orders,
+            max(1, int(round(total_orders * 0.14))),
+            max(1, int(round(total_orders * 0.09))),
+            max(1, int(round(total_orders * 0.04))),
+            max(1, int(round(total_orders * 0.06))),
+            max(1, int(round(total_orders * 0.02))),
+            max(1, int(round(total_orders * 0.01))),
+            max(1, int(round(total_orders * 0.05))),
+        ],
     })
 
+    # توزیع روز هفته طوری نرمال می‌شود که جمع دقیقاً برابر کل درآمد شود.
     wd = _rng(5)
     wmul = np.array([1.05, 0.98, 1.08, 1.12, 1.18, 0.72, 0.46]) * wd.normal(1, 0.04, 7)
-    weekday = pd.DataFrame({"day": WEEK, "total": (total_rev / 7 * wmul).round()})
+    wmul = wmul / wmul.sum()
+    wd_vals = np.rint(total_rev * wmul).astype(np.int64)
+    wd_vals[-1] += total_rev - int(wd_vals.sum())
+    weekday = pd.DataFrame({"day": WEEK, "total": wd_vals})
 
     ro = _rng(11)
     statuses = ["delivered", "shipped", "processing", "reserved", "partially_delivered", "cancelled"]
@@ -592,7 +881,7 @@ def demo_dashboard(start: date, end: date) -> dict:
         "kpis": kpis, "revenue_series": rev_series, "funnel": funnel, "rfm": rfm,
         "top_products": top, "order_status": order_status, "weekday": weekday,
         "recent": recent, "avg_clv": 184_000_000, "avg_orders": 4.7,
-        "aov": int(total_rev / max(total_orders, 1)),
+        "aov": aov,
         "conversion": round(funnel["orders"] / funnel["searches"] * 100, 1),
     }
 
@@ -821,17 +1110,40 @@ def real_inventory() -> tuple[pd.DataFrame, list[tuple[str, str]]]:
 # ═══════════════════════════════════════════════════════════════════════════════
 def demo_behavior(start: date, end: date) -> dict:
     r = _rng(31)
+    dash = demo_dashboard(start, end)
+    fn = dash["funnel"]
+    searches_total = int(fn["searches"])
+    days = pd.date_range(start, end)
+    weights = r.normal(1.0, 0.16, len(days)).clip(min=0.35)
+    weights = weights / weights.sum()
+    daily_counts = np.rint(searches_total * weights).astype(np.int64)
+    daily_counts[-1] += searches_total - int(daily_counts.sum())
+    if daily_counts[-1] < 0:
+        daily_counts = np.maximum(daily_counts, 0)
+        searches_total = int(daily_counts.sum())
+    trend = pd.DataFrame({"d": days, "count": daily_counts})
+
     qs = ["میلگرد ۱۴", "سیمان پاکتی", "تیرآهن ۱۸", "آجر سفال", "ورق سیاه",
           "میلگرد ۱۶", "نبشی ۵", "پروفیل ۴۰", "ناودانی ۱۰", "سیمان فله"]
-    top = pd.DataFrame({"q": qs, "count": sorted(r.integers(140, 1450, 10), reverse=True)})
+    q_weights = np.sort(r.uniform(0.3, 1.0, len(qs)))[::-1]
+    q_share = q_weights / q_weights.sum() * 0.28
+    top_counts = np.maximum(1, np.rint(searches_total * q_share).astype(np.int64))
+    top = pd.DataFrame({"q": qs, "count": sorted(top_counts.tolist(), reverse=True)})
+
+    zero_total = int(round(searches_total * 0.142))
     zq = ["لوله مانیسمان", "شیرآلات بهداشتی", "کاشی دیواری", "گچ سفیدکاری",
           "رنگ نسوز", "عایق رطوبتی", "موزاییک حیاطی"]
-    zero = pd.DataFrame({"q": zq, "count": sorted(r.integers(30, 280, 7), reverse=True)})
-    days = pd.date_range(start, end)
-    trend = pd.DataFrame({"d": days, "count": r.normal(430, 70, len(days)).clip(min=60).round()})
+    z_weights = np.sort(r.uniform(0.25, 1.0, len(zq)))[::-1]
+    z_share = z_weights / z_weights.sum() * 0.35
+    zero_counts = np.maximum(1, np.rint(zero_total * z_share).astype(np.int64)) if zero_total > 0 else np.zeros(len(zq), dtype=np.int64)
+    zero = pd.DataFrame({"q": zq, "count": sorted(zero_counts.tolist(), reverse=True)})
+
+    views = max(fn["orders"] + 1, int(round(searches_total * 2.15)))
     return {
-        "searches_total": int(trend["count"].sum()),
-        "zero_rate": 14.2, "abandon_rate": 68.5, "view_purchase": 4.8,
+        "searches_total": searches_total,
+        "zero_rate": round(zero_total / searches_total * 100, 1) if searches_total else 0.0,
+        "abandon_rate": round((1 - fn["orders"] / fn["carts"]) * 100, 1) if fn["carts"] else 0.0,
+        "view_purchase": round(fn["orders"] / views * 100, 1) if views else 0.0,
         "top": top, "zero": zero, "trend": trend,
     }
 
@@ -993,12 +1305,11 @@ def system_wallet_user_ids() -> dict:
 
 def demo_financial(start: date, end: date) -> dict:
     r = _rng(61)
-    days = pd.date_range(start, end)
+    dash = demo_dashboard(start, end)
+    rs = dash["revenue_series"]
+    days = rs["d"]
     n = len(days)
-    trend = np.linspace(0.85, 1.35, n)
-    daily_rev = (r.normal(600_000_000, 90_000_000, n) * trend).clip(min=80_000_000).round()
-    daily_ord = (daily_rev / r.normal(85_000_000, 5e6, n)).round().clip(min=1).astype(int)
-    rev_df = jalali_months(pd.DataFrame({"d": days, "revenue": daily_rev, "orders": daily_ord}))
+    rev_df = jalali_months(pd.DataFrame({"d": days, "revenue": rs["total"], "orders": rs["orders"]}))
     types = list(_TX_TYPES)
     tx_cnt = r.integers(120, 800, len(types))
     tx_vol = r.integers(5_000_000_000, 85_000_000_000, len(types))
@@ -1139,12 +1450,12 @@ SEG_GUIDE = [
     {
         "seg": "at_risk",     "fa": "در معرض ریزش",   "color": "#f59e0b",
         "desc": "قبلاً خرید خوبی داشتند؛ مدتی است غایب — هنوز قابل بازگشت",
-        "action": "🔴 پیامک «دلتنگتیم» + کد تخفیف ۱۰٪ دوماهه (SendWinBackOffer)",
+        "action": "<span class=\"inline-dot danger\"></span>پیامک «دلتنگتیم» + کد تخفیف ۱۰٪ دوماهه (SendWinBackOffer)",
     },
     {
         "seg": "hibernating", "fa": "خواب‌رفته",      "color": "#ef4444",
         "desc": "غیرفعال برای مدت طولانی؛ تلاش بیشتری برای بازگشت نیاز دارد",
-        "action": "🔴 کمپین بازگشت قوی‌تر: تخفیف استثنایی، تماس مستقیم فروش",
+        "action": "<span class=\"inline-dot danger\"></span>کمپین بازگشت قوی‌تر: تخفیف استثنایی، تماس مستقیم فروش",
     },
     {
         "seg": "lost",        "fa": "ازدست‌رفته",     "color": "#9f1239",
@@ -1232,27 +1543,37 @@ def real_winback() -> tuple[dict, list[tuple[str, str]]]:
 RECOVERY_RATE = 0.10        # سهم قابل‌بازگشت با کوپن (محتاطانه)
 
 
-def demo_abandonment() -> dict:
+def demo_abandonment(start: date | None = None, end: date | None = None) -> dict:
+    if start is None or end is None:
+        end = tehran_today()
+        start = end - timedelta(days=89)
+    span = max(1, (end - start).days + 1)
     r = _rng(71)
-    n = 26
-    mobiles = [f"۰۹{fa(r.integers(100000000, 399999999), sep=False)}" for _ in range(n)]
-    hours = r.integers(2, 480, n)
-    items = r.integers(1, 7, n)
-    value = (r.integers(8, 220, n) * 1_000_000).astype(int)
+    placed = max(4, int(round(span * 1.32)))
+    abandoned = max(1, int(round(placed * 0.22)))
+    n_rows = min(abandoned, 200)
+    max_hours = max(2, span * 24)
+    mobiles = [f"۰۹{fa(r.integers(100000000, 399999999), sep=False)}" for _ in range(n_rows)]
+    hours = r.integers(1, max_hours + 1, n_rows)
+    items = r.integers(1, 7, n_rows)
+    value = (r.integers(8, 220, n_rows) * 1_000_000).astype(np.int64)
     df = pd.DataFrame({
         "mobile": mobiles, "hours_since": hours, "items": items, "cart_value": value,
     }).sort_values("cart_value", ascending=False).reset_index(drop=True)
-    abandoned = len(df)
-    placed = 118                            # سفارش‌های ثبت‌شده در همان بازه
+    if abandoned == n_rows:
+        lost_value = int(df["cart_value"].sum())
+    else:
+        lost_value = int(round(float(df["cart_value"].mean()) * abandoned))
+    total_carts = abandoned + placed
     return {
         "carts": df,
-        "total_carts": abandoned + placed,
+        "total_carts": total_carts,
         "placed": placed,
         "abandoned": abandoned,
-        "abandon_rate": round(abandoned / (abandoned + placed) * 100, 1),
-        "lost_value": int(df["cart_value"].sum()),
-        "recoverable": int(df["cart_value"].sum() * RECOVERY_RATE),
-        "avg_value": int(df["cart_value"].mean()),
+        "abandon_rate": round(abandoned / total_carts * 100, 1),
+        "lost_value": lost_value,
+        "recoverable": int(lost_value * RECOVERY_RATE),
+        "avg_value": int(lost_value // abandoned) if abandoned else 0,
     }
 
 
@@ -1321,23 +1642,36 @@ ARRIVAL_SRC = {
 
 def demo_delivery(start: date, end: date) -> dict:
     r = _rng(81)
-    registered, arrived, delivered = 486, 431, 388
     days = pd.date_range(start, end)
-    trend = pd.DataFrame({
-        "d": days,
-        "delivered": r.normal(delivered / max(len(days), 1), 2.2, len(days)).clip(min=0).round(),
-    })
+    n_days = len(days)
+    daily_del = np.rint(r.normal(4.3, 1.8, n_days).clip(min=1)).astype(np.int64)
+    trend = pd.DataFrame({"d": days, "delivered": daily_del})
+    delivered = int(trend["delivered"].sum())
+    late = int(round(delivered * 0.12))
+    on_time = delivered - late
+    returned = int(round(delivered * 0.045)) if delivered >= 10 else 0
+    expired = int(round(delivered * 0.065)) if delivered >= 10 else 0
+    arrived = delivered + returned + expired
+    in_transit = max(1, int(round(arrived * 0.12)))
+    registered = arrived + in_transit
+    driver_link = int(round(arrived * 0.82))
+    backoffice = arrived - driver_link
+    n_pend = min(12, expired) if expired > 0 else 0
+    if n_pend > 0:
+        pending = pd.DataFrame({
+            "order": [f"EZ-۱۴۰۴{i:04d}".translate(_FA) for i in range(1, n_pend + 1)],
+            "hours_left": r.integers(-40, 5, n_pend),
+            "weight": r.integers(3, 26, n_pend) * 1000,
+        }).sort_values("hours_left").reset_index(drop=True)
+    else:
+        pending = pd.DataFrame(columns=["order", "hours_left", "weight"])
     return {
         "funnel": {"registered": registered, "arrived": arrived, "delivered": delivered},
-        "on_time": 341, "late": 47, "expired": 26, "returned": 17,
+        "on_time": on_time, "late": late, "expired": expired, "returned": returned,
         "avg_to_arrive": 38.4, "avg_to_confirm": 3.1,
-        "sources": pd.DataFrame({"arrival_source": ["driver_link", "backoffice"], "count": [352, 79]}),
+        "sources": pd.DataFrame({"arrival_source": ["driver_link", "backoffice"], "count": [driver_link, backoffice]}),
         "trend": trend,
-        "pending": pd.DataFrame({
-            "order": [f"EZ-۱۴۰۴{i:04d}".translate(_FA) for i in range(1, 13)],
-            "hours_left": r.integers(-40, 5, 12),
-            "weight": r.integers(3, 26, 12) * 1000,
-        }).sort_values("hours_left").reset_index(drop=True),
+        "pending": pending,
     }
 
 
@@ -1587,7 +1921,7 @@ def real_debt(start: date, end: date) -> tuple[dict, list[tuple[str, str]]]:
 # از پنج جدولش خوانده نمی‌شد: پنل سمتِ خریدار را کامل می‌دید و سمتِ عرضه را
 # اصلاً نه.
 #
-# ⚠️ `orders` هیچ ستونِ `supplier_user_id` ندارد — تأمین‌کننده روی **سطرهای**
+# توجه: `orders` هیچ ستونِ `supplier_user_id` ندارد — تأمین‌کننده روی **سطرهای**
 # سفارش می‌نشیند (`order_items.supplier_user_id`). پس پیوستِ مستقیمِ
 # `orders → order_items` مبلغِ تسویه را به تعدادِ سطرهای سفارش **چند برابر**
 # می‌کند؛ یک سفارشِ دوقلمی دو برابر پرداختی نشان می‌دهد و هیچ خطایی هم نمی‌دهد.
@@ -1819,33 +2153,37 @@ if "demo" not in st.session_state:
 _ERRORS: list[tuple[str, str]] = []
 
 # ── data-freshness chip: how current are these numbers? (data recency, not session) ──
-_chip = ("display:inline-flex;align-items:center;gap:5px;font-size:.72rem;font-weight:700;"
-         "padding:3px 11px;border-radius:999px;margin-top:8px;")
 if st.session_state.demo:
-    _fresh = (f'<span style="{_chip}color:#9a3412;background:#fff1e6;border:1px solid #ffd9b8">'
-              '<span style="font-size:.6rem">●</span> داده‌ی نمونه — بدون اتصال به دیتابیس</span>')
+    _fresh = (
+        '<span class="mode-chip demo">'
+        '<span class="mode-dot"></span>داده‌ی نمونه — بدون اتصال به دیتابیس</span>'
+    )
 else:
     _ts, _fresh_errs = data_freshness()
     _ERRORS.extend(_fresh_errs)
-    _live = f'{_chip}color:#136c34;background:#e7f9ee;border:1px solid #b6ecc8'
     if _ts is not None:
         _when = f'{j_label(_ts.date(), "full")} · {_ts.strftime("%H:%M").translate(_FA)}'
-        _fresh = (f'<span style="{_live}"><span style="font-size:.6rem">●</span> '
-                  f'آخرین سفارش در داده: {_when}</span>')
+        _fresh = (
+            '<span class="mode-chip live">'
+            f'<span class="mode-dot"></span>آخرین سفارش در داده: {_when}</span>'
+        )
     else:
-        _fresh = (f'<span style="{_live}"><span style="font-size:.6rem">●</span> '
-                  'متصل به داده‌ی واقعی</span>')
+        _fresh = (
+            '<span class="mode-chip live">'
+            '<span class="mode-dot"></span>متصل به داده‌ی واقعی</span>'
+        )
 
-_brand_col, _mode_col, _ref_col = st.columns([2.5, 1.15, 0.42], vertical_alignment="center")
+_brand_col, _mode_col, _ref_col = st.columns([2.9, 1.25, 0.25], vertical_alignment="center")
 with _brand_col:
     st.markdown(
         '<div class="topbar">'
-        '<div class="brand-logo">⚡</div>'
+        f'<div class="brand-logo">{svg_icon("zap", 18, "#ffffff", 2.0)}</div>'
         '<div class="brand-txt">'
-        '<h1>EliteZone Analytics</h1>'
-        '<p>پنل هوش تجاری · فروش · مشتری · تأمین · موجودی</p>'
+        '<div class="brand-title">EliteZone Analytics</div>'
+        '<div class="brand-meta">'
+        '<span class="brand-sub">هوش تجاری · فروش · مشتری · تأمین · موجودی</span>'
         f'{_fresh}'
-        '</div></div>',
+        '</div></div></div>',
         unsafe_allow_html=True,
     )
 with _mode_col:
@@ -1860,7 +2198,8 @@ with _mode_col:
             st.session_state.demo = _want_demo
             st.rerun()
 with _ref_col:
-    if st.button("↻", help="پاک کردن کش و بازخوانی داده‌ها", use_container_width=True, key="topbar_refresh"):
+    if st.button(" ", icon=":material/refresh:", help="پاک کردن کش و بازخوانی داده‌ها",
+                 use_container_width=True, key="topbar_refresh"):
         st.cache_data.clear()
         st.rerun()
 
@@ -1868,22 +2207,21 @@ st.markdown('<hr class="app-divider">', unsafe_allow_html=True)
 
 tab = st.segmented_control(
     "بخش",
-    ["داشبورد", "مالی", "تحویل و حمل", "بدهی و تسویه", "تأمین‌کننده", "رفتار و جستجو",
-     "نگه‌داشت مشتری", "موجودی انبار", "بازگشت مشتری", "رهاسازی سبد"],
+    ["داشبورد", "مالی", "تحویل", "بدهی", "تأمین‌کننده",
+     "رفتار", "نگه‌داشت", "موجودی", "بازگشت", "سبد رها"],
     default="داشبورد", key="nav", label_visibility="collapsed",
 ) or "داشبورد"
 DEMO = st.session_state.demo
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Global date filter (sidebar) — one source of truth for all date-aware tabs
-# (داشبورد، مالی، رفتار). تب‌های وضعیت‌محور (کوهورت/موجودی/بازگشت/سبد) بازه‌ی خود را دارند.
 # ═══════════════════════════════════════════════════════════════════════════════
 with st.sidebar:
     st.markdown(
-        '<div style="font-size:1rem;font-weight:800;color:#0b1220;margin:.2rem 0 .15rem;'
-        'display:flex;align-items:center;gap:7px">📅 فیلتر سراسری</div>'
-        '<div style="font-size:.74rem;color:#9aa3b2;margin-bottom:1rem;line-height:1.7">'
-        'این بازه روی داشبورد، مالی، تحویل، بدهی، تأمین‌کننده، رفتار و رهاسازی سبد اعمال می‌شود.</div>',
+        '<div style="font-size:.9rem;font-weight:700;color:#0f172a;margin:.1rem 0 .25rem;'
+        f'display:flex;align-items:center;gap:7px">{svg_icon("calendar", 15, "#4f46e5")}<span>فیلتر سراسری</span></div>'
+        '<div style="font-size:.73rem;color:#64748b;margin-bottom:.95rem;line-height:1.7">'
+        'روی داشبورد، مالی، تحویل، بدهی، تأمین‌کننده، رفتار و سبد رها اعمال می‌شود.</div>',
         unsafe_allow_html=True,
     )
     _today = tehran_today()                     # «امروزِ» تهران، نه ساعتِ میزبانِ پنل
@@ -1910,9 +2248,10 @@ with st.sidebar:
     if G_START > G_END:                         # backwards custom range → swap defensively
         G_START, G_END = G_END, G_START
     st.markdown(
-        '<div style="margin-top:.9rem;padding:.6rem .8rem;background:#f3f5ff;border:1px solid #e0e7ff;'
-        'border-radius:12px;font-size:.78rem;color:#3730a3;font-weight:700;text-align:center;'
-        f'direction:rtl">{j_label(G_START, "full")} تا {j_label(G_END, "full")}</div>',
+        '<div style="margin-top:.85rem;padding:.55rem .75rem;background:#f8fafc;'
+        'border:1px solid rgba(15,23,42,.08);border-radius:9px;font-size:.75rem;'
+        'color:#334155;font-weight:600;text-align:center;direction:rtl">'
+        f'{j_label(G_START, "full")} تا {j_label(G_END, "full")}</div>',
         unsafe_allow_html=True,
     )
 
@@ -1932,41 +2271,30 @@ if tab == "داشبورد":
 
     # ── KPI cards ──
     k = D["kpis"]
-    G = {
-        "indigo": ("linear-gradient(135deg,#4f46e5,#6366f1)", "rgba(79,70,229,.38)"),
-        "green":  ("linear-gradient(135deg,#059669,#10b981)", "rgba(5,150,105,.34)"),
-        "cyan":   ("linear-gradient(135deg,#0891b2,#06b6d4)", "rgba(8,145,178,.34)"),
-        "violet": ("linear-gradient(135deg,#7c3aed,#8b5cf6)", "rgba(124,58,237,.34)"),
-        "rose":   ("linear-gradient(135deg,#e11d48,#f43f5e)", "rgba(225,29,72,.32)"),
-        "amber":  ("linear-gradient(135deg,#d97706,#f59e0b)", "rgba(217,119,6,.32)"),
-    }
-    # mini sparklines for the two flow metrics (state metrics stay clean)
     _rs = D["revenue_series"]
-    _spk_rev = spark_svg((to_float_series(_rs["total"]) / 10.0).tolist(), "#4f46e5") if not _rs.empty else ""
-    _spk_ord = spark_svg(to_float_series(_rs["orders"]).tolist(), "#10b981") if (not _rs.empty and "orders" in _rs.columns) else ""
+    _spk_rev = spark_svg((to_float_series(_rs["total"]) / 10.0).tolist(), "#4f46e5", h=22) if not _rs.empty else ""
+    _spk_ord = spark_svg(to_float_series(_rs["orders"]).tolist(), "#059669", h=22) if (not _rs.empty and "orders" in _rs.columns) else ""
     cards = (
-        kpi_html("💰", *G["indigo"], fa_money(k["revenue"][0]),    "درآمد",            k["revenue"][1], _spk_rev) +
-        kpi_html("📦", *G["green"],  fa(k["orders"][0]),           "سفارش تکمیل‌شده",  k["orders"][1], _spk_ord) +
-        kpi_html("👥", *G["cyan"],   fa(k["customers"][0]),        "کل مشتریان",        k["customers"][1]) +
-        kpi_html("✅", *G["violet"], fa(k["active"][0]),           "مشتریان فعال",      k["active"][1]) +
-        kpi_html("⚠️", *G["rose"],   fa(k["churned"][0]),          "ریزش مشتری",        k["churned"][1]) +
-        kpi_html("📉", *G["amber"],  fa(k["churn_rate"][0]) + "٪", "نرخ ریزش",          k["churn_rate"][1])
+        kpi_money_html("wallet", "indigo", k["revenue"][0], "درآمد", k["revenue"][1], _spk_rev, show_foot=True) +
+        kpi_html("package", "green", fa(k["orders"][0]), "سفارش موفق", k["orders"][1], _spk_ord, unit="سفارش", show_foot=True) +
+        kpi_html("users", "cyan", fa(k["customers"][0]), "کل مشتریان", k["customers"][1], unit="مشتری", show_foot=True) +
+        kpi_html("user_check", "violet", fa(k["active"][0]), "مشتریان فعال", k["active"][1], unit="مشتری", show_foot=True) +
+        kpi_html("user_x", "rose", fa(k["churned"][0]), "ریزش مشتری", k["churned"][1], unit="مشتری", show_foot=True) +
+        kpi_html("trending_down", "amber", fa(k["churn_rate"][0]), "نرخ ریزش", k["churn_rate"][1], unit="درصد از کل", show_foot=True)
     )
     st.markdown(f'<div class="kpi-grid">{cards}</div>', unsafe_allow_html=True)
 
     # ── KPI alerts ──
     _cr = k["churn_rate"][0]
     if _cr >= 25:
-        st.markdown(
-            f'<div class="alert-danger">🚨 نرخ ریزش مشتری به <b>{fa(_cr)}٪</b> رسیده! '
-            f'فوری به تب «بازگشت مشتری» بروید و کمپین win-back راه‌اندازی کنید.</div>',
-            unsafe_allow_html=True,
+        alert_box(
+            "danger", "alert_triangle",
+            f'نرخ ریزش مشتری به <b>{fa(_cr)}٪</b> رسیده است — در تب «بازگشت» کمپین win-back را فعال کنید.',
         )
     elif _cr >= 15:
-        st.markdown(
-            f'<div class="alert-warn">⚠️ نرخ ریزش <b>{fa(_cr)}٪</b> — '
-            f'در آستانه هشدار است. بررسی سگمنت‌های at_risk توصیه می‌شود.</div>',
-            unsafe_allow_html=True,
+        alert_box(
+            "warn", "alert_triangle",
+            f'نرخ ریزش <b>{fa(_cr)}٪</b> — در آستانه‌ی هشدار است. بررسی سگمنت‌های در معرض ریزش توصیه می‌شود.',
         )
 
     # ── Row A: revenue (wide) + order status ──
@@ -1975,19 +2303,20 @@ if tab == "داشبورد":
         with st.container(border=True):
             df_rev = D["revenue_series"]
             if df_rev.empty:
-                card_title("📈 روند فروش")
+                card_title("روند فروش", icon="trending_up")
                 empty_state("داده‌ای برای این بازه وجود ندارد.")
             else:
                 yt = to_float_series(df_rev["total"]) / 10.0     # toman
                 div, unit = unit_of(float(yt.max()))
                 y_act = yt / div
                 fc = forecast_series(df_rev["d"], y_act.tolist(), horizon=7)
-                card_title("📈 روند فروش",
-                           f"{unit} · روزانه" + ("  ·  ۷ روز پیش‌بینی" if fc else ""))
+                card_title("روند فروش",
+                           f"{unit} · روزانه" + (" · ۷ روز پیش‌بینی" if fc else ""),
+                           icon="trending_up")
                 fig = go.Figure(go.Scatter(
                     x=df_rev["d"], y=y_act, mode="lines",
-                    fill="tozeroy", fillcolor="rgba(79,70,229,.10)",
-                    line=dict(color="#4f46e5", width=3, shape="spline"),
+                    fill="tozeroy", fillcolor="rgba(79,70,229,.06)",
+                    line=dict(color="#4f46e5", width=2.2, shape="spline"),
                     hovertemplate="<b>%{x|%Y/%m/%d}</b><br>%{y:,.1f} " + unit + "<extra></extra>",
                 ))
                 _axis_max = float(y_act.max())
@@ -2000,20 +2329,24 @@ if tab == "داشبورد":
                     fig.add_trace(go.Scatter(x=_bx, y=_hi, mode="lines",
                         line=dict(width=0), hoverinfo="skip", showlegend=False))
                     fig.add_trace(go.Scatter(x=_bx, y=_lo, mode="lines", fill="tonexty",
-                        fillcolor="rgba(124,58,237,.13)", line=dict(width=0),
+                        fillcolor="rgba(99,102,241,.10)", line=dict(width=0),
                         hoverinfo="skip", showlegend=False))
                     fig.add_trace(go.Scatter(x=_bx, y=_by, mode="lines",
-                        line=dict(color="#7c3aed", width=2.5, dash="dash"),
+                        line=dict(color="#6366f1", width=2.0, dash="dash"),
                         hovertemplate="<b>%{x|%Y/%m/%d}</b><br>پیش‌بینی: %{y:,.1f} " + unit + "<extra></extra>"))
                     _axis_max = max(_axis_max, float(max(fc["hi"])))
                     _tick_dates += list(fc["dates"])
                 _jx_vals, _jx_txt = jalali_x_ticks(_tick_dates)
                 fig.update_xaxes(tickmode="array", tickvals=_jx_vals, ticktext=_jx_txt)
                 fa_axis(fig, _axis_max, "y")
-                st.plotly_chart(style_fig(fig, 250), width="stretch", config=PLOT_CFG)
+                fig.update_yaxes(rangemode="tozero")
+                st.plotly_chart(style_fig(fig, 306, lm=54, bm=56, rm=24, tm=14),
+                                width="stretch", config=PLOT_CFG)
     with a2:
         with st.container(border=True):
-            card_title("🧾 وضعیت سفارش‌ها", "کل تاریخ" if not DEMO else "")
+            card_title("وضعیت سفارش‌ها",
+                       "کل تاریخ" if not DEMO else "شامل در جریان و لغوشده",
+                       icon="receipt")
             os_df = D["order_status"]
             if os_df.empty:
                 empty_state("سفارشی ثبت نشده.")
@@ -2021,16 +2354,13 @@ if tab == "داشبورد":
                 _os_vals = to_float_series(os_df["count"])
                 labels = [STATUS.get(s, (str(s),))[0] for s in os_df["status"]]
                 colors = [STATUS.get(s, (s, "#475569", "#e5e7eb"))[1] for s in os_df["status"]]
-                fig = go.Figure(go.Pie(
-                    labels=labels, values=_os_vals, hole=.62,
-                    marker=dict(colors=colors, line=dict(color="#fff", width=2)),
-                    textinfo="percent", textfont=dict(family=FONT, size=11),
-                    hovertemplate="<b>%{label}</b>: %{value}<extra></extra>",
-                ))
-                fig.update_layout(annotations=[dict(
-                    text=fa(int(_os_vals.sum())), x=.5, y=.5,
-                    font=dict(size=20, color="#0b1220", family=FONT), showarrow=False)])
-                st.plotly_chart(style_fig(fig, 250, legend=True, lm=12), width="stretch", config=PLOT_CFG)
+                fig = donut_fig(
+                    labels, _os_vals, colors,
+                    center_top=fa(int(_os_vals.sum())),
+                    center_sub="کل سفارش‌ها",
+                    h=306, unit_label="سفارش", legend=True, bm=78,
+                )
+                st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
 
     # ── Row B: weekday + funnel + RFM ──
     b1, b2, b3 = st.columns(3)
@@ -2039,14 +2369,14 @@ if tab == "داشبورد":
             wd = D["weekday"]
             _wd_vals = to_float_series(wd["total"]) if not wd.empty else pd.Series(dtype=float)
             if wd.empty or _wd_vals.sum() == 0:
-                card_title("📅 فروش بر اساس روز هفته")
+                card_title("فروش بر اساس روز هفته", icon="calendar")
                 empty_state("داده‌ای موجود نیست.")
             else:
                 yt = _wd_vals / 10.0
                 div, unit = unit_of(float(yt.max()))
-                card_title("📅 فروش بر اساس روز هفته", unit)
+                card_title("فروش بر اساس روز هفته", unit, icon="calendar")
                 ymax = int(_wd_vals.idxmax())
-                colors = ["#c7d2fe"] * len(wd)
+                colors = ["#e0e7ff"] * len(wd)
                 if 0 <= ymax < len(colors):
                     colors[ymax] = "#4f46e5"
                 fig = go.Figure(go.Bar(
@@ -2054,15 +2384,17 @@ if tab == "داشبورد":
                     marker=dict(color=colors),
                     hovertemplate="<b>%{x}</b><br>%{y:,.1f} " + unit + "<extra></extra>",
                 ))
-                fig.update_layout(barcornerradius=7)
+                fig.update_layout(barcornerradius=6)
                 fa_axis(fig, (yt / div).max(), "y")
-                st.plotly_chart(style_fig(fig, 250), width="stretch", config=PLOT_CFG)
+                fig.update_yaxes(rangemode="tozero")
+                st.plotly_chart(style_fig(fig, 276, lm=52, bm=56), width="stretch", config=PLOT_CFG)
     with b2:
         with st.container(border=True):
             _since = D.get("search_since")
-            card_title("🎯 قیف فروش",
-                       f"از {j_label(_since, 'full')} — جستجو فقط {fa(SEARCH_RETENTION_DAYS)} روز نگه‌داری می‌شود"
-                       if _since else "بازه‌ی انتخابی")
+            card_title("قیف فروش",
+                       f"از {j_label(_since, 'full')} ({fa(SEARCH_RETENTION_DAYS)} روز)"
+                       if _since else "بازه‌ی انتخابی",
+                       icon="target")
             fn = D["funnel"]
             if fn["searches"] <= 0:
                 empty_state("داده کافی برای قیف وجود ندارد.")
@@ -2070,34 +2402,33 @@ if tab == "داشبورد":
                 st.markdown(
                     funnel_html([
                         ("جستجو",     int(fn["searches"]), "#4f46e5"),
-                        ("سبد خرید",  int(fn["carts"]),    "#06b6d4"),
-                        ("ثبت سفارش", int(fn["orders"]),   "#10b981"),
+                        ("سبد خرید",  int(fn["carts"]),    "#0284c7"),
+                        ("ثبت سفارش", int(fn["orders"]),   "#059669"),
                     ]),
                     unsafe_allow_html=True,
                 )
     with b3:
         with st.container(border=True):
-            card_title("👥 سگمنت‌بندی RFM")
+            card_title("سگمنت‌بندی RFM", f"{fa(int(to_float_series(D['rfm']['count']).sum()))} مشتری" if not D["rfm"].empty else "", icon="users")
             rfm = D["rfm"]
             if rfm.empty:
                 empty_state("داده RFM محاسبه نشده.")
             else:
-                fig = go.Figure(go.Pie(
-                    labels=rfm["segment"], values=rfm["count"], hole=.62,
-                    marker=dict(colors=PAL, line=dict(color="#fff", width=2)),
-                    textinfo="percent", textfont=dict(family=FONT, size=10),
-                    hovertemplate="<b>%{label}</b>: %{value}<extra></extra>",
-                ))
-                fig.update_layout(annotations=[dict(text="RFM", x=.5, y=.5,
-                    font=dict(size=16, color="#0b1220", family=FONT), showarrow=False)])
-                st.plotly_chart(style_fig(fig, 250, legend=True, lm=12), width="stretch", config=PLOT_CFG)
+                fig = donut_fig(
+                    rfm["segment"], rfm["count"], PAL,
+                    center_top=fa(int(to_float_series(rfm["count"]).sum())),
+                    center_sub="کل مشتریان",
+                    h=276, unit_label="مشتری", legend=True, bm=72,
+                )
+                st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
 
     # ── Row C: top products (wide) + CLV/avg ──
     c1, c2 = st.columns([2, 1])
     with c1:
         with st.container(border=True):
-            card_title("🏆 محصولات پرفروش",
-                       "کل تاریخ · بر اساس وزن فروخته‌شده (تن)" if not DEMO else "بر اساس وزن فروخته‌شده (تن)")
+            card_title("محصولات پرفروش",
+                       "کل تاریخ · وزن (تن)" if not DEMO else "بر اساس وزن فروخته‌شده (تن)",
+                       icon="award")
             tp = D["top_products"].copy()
             tp["وزن"] = to_float_series(tp["وزن"]) / 1000.0   # کیلوگرم → تن
             if tp.empty or tp["وزن"].sum() == 0:
@@ -2107,43 +2438,34 @@ if tab == "داشبورد":
                 fig = go.Figure(go.Bar(
                     x=tp["وزن"], y=tp["محصول"], orientation="h",
                     text=[fa(round(float(v), 1)) for v in tp["وزن"]], textposition="auto",
-                    textfont=dict(color="#fff", size=12, family=FONT),
+                    textfont=dict(color="#ffffff", size=11, family=FONT),
                     marker=dict(color="#4f46e5"),
                     hovertemplate="<b>%{y}</b><br>%{x:,.1f} تن<extra></extra>",
                 ))
-                fig.update_layout(barcornerradius=7)
+                fig.update_layout(barcornerradius=6)
                 fa_axis(fig, tp["وزن"].max(), "x")
-                st.plotly_chart(style_fig(fig, 250, lm=155), width="stretch", config=PLOT_CFG)
+                st.plotly_chart(style_fig(fig, 250, lm=145, bm=46), width="stretch", config=PLOT_CFG)
     with c2:
         with st.container(border=True):
-            card_title("📌 شاخص‌های کلیدی")
-
-            def mini(label, value, color):
-                st.markdown(
-                    '<div style="display:flex;justify-content:space-between;align-items:baseline;'
-                    'padding:.6rem 0;border-bottom:1px solid #f1f2f6">'
-                    f'<span style="color:#6b7280;font-size:.82rem;font-weight:600">{label}</span>'
-                    f'<b style="color:{color};font-size:1.18rem">{value}</b></div>',
-                    unsafe_allow_html=True)
-
-            mini("میانگین ارزش طول عمر (CLV)", fa_money(D["avg_clv"]), "#7c3aed")
-            mini("میانگین ارزش هر سفارش (AOV)", fa_money(D["aov"]), "#4f46e5")
-            mini("وفاداری (سفارش/مشتری)", fa(D["avg_orders"]), "#06b6d4")
-            mini("نرخ تبدیل (جستجو→خرید)", fa(D["conversion"]) + "٪", "#16a34a")
+            card_title("شاخص‌های کلیدی", icon="bar_chart")
+            mini_row("میانگین ارزش طول عمر (CLV)", fa_money(D["avg_clv"]), "#7c3aed")
+            mini_row("میانگین ارزش سفارش (AOV)", fa_money(D["aov"]), "#4f46e5")
+            mini_row("وفاداری (سفارش / مشتری)", fa(D["avg_orders"]), "#0284c7")
+            mini_row("نرخ تبدیل (جستجو → خرید)", fa(D["conversion"]) + "٪", "#059669")
 
     # ── Row D: recent orders ──
     with st.container(border=True):
-        _rh1, _rh2 = st.columns([4, 1])
+        _rh1, _rh2 = st.columns([4, 1], vertical_alignment="center")
         with _rh1:
-            card_title("🧾 سفارش‌های اخیر", "۱۰ مورد آخر")
+            card_title("سفارش‌های اخیر", "۱۰ مورد آخر", icon="list")
         ro = D["recent"]
         if ro.empty:
             empty_state("سفارشی ثبت نشده.")
         else:
             with _rh2:
                 st.download_button(
-                    "⬇ CSV", df_csv(ro), "orders.csv", "text/csv",
-                    key="dl_orders", use_container_width=True,
+                    "خروجی CSV", df_csv(ro), "orders.csv", "text/csv",
+                    key="dl_orders", use_container_width=True, icon=":material/download:",
                 )
             rows = ""
             for _, x in ro.iterrows():
@@ -2168,8 +2490,7 @@ if tab == "داشبورد":
 # ═══════════════════════════════════════════════════════════════════════════════
 elif tab == "مالی":
     st.markdown(
-        '<p style="color:#6b7280;font-size:.86rem;margin:.2rem 0 1.1rem;font-weight:500">'
-        'درآمد ماهانه، گردش کیف‌پول و ترکیب تراکنش‌های مالی</p>',
+        '<p class="page-sub">درآمد ماهانه، گردش کیف‌پول و ترکیب تراکنش‌های مالی</p>',
         unsafe_allow_html=True,
     )
     _fs, _fe = G_START, G_END
@@ -2184,19 +2505,14 @@ elif tab == "مالی":
     # ── KPI ──
     fk = F["kpis"]
     _fcards = (
-        kpi_html("💰", "linear-gradient(135deg,#4f46e5,#6366f1)", "rgba(79,70,229,.36)",
-                 fa_money(fk["total_rev"]), "درآمد فروش موفق", None) +
-        kpi_html("⬇", "linear-gradient(135deg,#059669,#10b981)", "rgba(5,150,105,.34)",
-                 fa_money(fk["total_dep"]), "واریز به کیف‌پول", None) +
-        kpi_html("⬆", "linear-gradient(135deg,#e11d48,#f43f5e)", "rgba(225,29,72,.30)",
-                 fa_money(fk["total_with"]), "برداشت از کیف‌پول", None) +
-        kpi_html("💼", "linear-gradient(135deg,#0891b2,#06b6d4)", "rgba(8,145,178,.30)",
-                 fa_money(fk["wallet_bal"]), "موجودی آزاد کیف‌پول‌ها", None) +
-        kpi_html("🔒", "linear-gradient(135deg,#d97706,#f59e0b)", "rgba(217,119,6,.30)",
-                 fa_money(fk["wallet_hold"]), "وجه امانی (hold)", None)
+        kpi_money_html("wallet", "indigo", fk["total_rev"], "درآمد فروش موفق") +
+        kpi_money_html("arrow_down_left", "green", fk["total_dep"], "واریز به کیف‌پول") +
+        kpi_money_html("arrow_up_right", "rose", fk["total_with"], "برداشت از کیف‌پول") +
+        kpi_money_html("briefcase", "cyan", fk["wallet_bal"], "موجودی آزاد کیف‌پول‌ها") +
+        kpi_money_html("lock", "amber", fk["wallet_hold"], "وجه امانی (hold)")
     )
     st.markdown(
-        f'<div class="kpi-grid" style="grid-template-columns:repeat(5,1fr)">{_fcards}</div>',
+        f'<div class="kpi-grid" style="grid-template-columns:repeat(5,minmax(0,1fr))">{_fcards}</div>',
         unsafe_allow_html=True,
     )
 
@@ -2207,52 +2523,51 @@ elif tab == "مالی":
             _mdf = F["monthly"]
             _mrev = to_float_series(_mdf["revenue"]) if not _mdf.empty else pd.Series(dtype=float)
             if _mdf.empty or _mrev.sum() == 0:
-                card_title("📅 درآمد ماهانه")
+                card_title("درآمد ماهانه", icon="calendar")
                 empty_state("داده‌ای موجود نیست.")
             else:
                 _yt = _mrev / 10.0
                 _div, _unit = unit_of(float(_yt.max()))
-                card_title("📅 درآمد ماهانه", _unit)
-                _colors_bar = [PAL[i % len(PAL)] for i in range(len(_mdf))]
+                card_title("درآمد ماهانه", _unit, icon="calendar")
                 fig = go.Figure(go.Bar(
                     x=_mdf["month"], y=_yt / _div,
-                    marker=dict(color=_colors_bar, line=dict(width=0)),
+                    marker=dict(color="#4f46e5", line=dict(width=0)),
                     text=[fa(round(float(v), 1)) for v in _yt / _div],
                     textposition="auto",
-                    textfont=dict(color="#fff", size=11, family=FONT),
+                    textfont=dict(color="#ffffff", size=11, family=FONT),
                     hovertemplate="<b>%{x}</b><br>%{y:,.1f} " + _unit + "<extra></extra>",
                 ))
-                fig.update_layout(barcornerradius=8)
+                fig.update_layout(barcornerradius=6)
                 fa_axis(fig, float((_yt / _div).max()), "y")
-                st.plotly_chart(style_fig(fig, 280, bm=60), width="stretch", config=PLOT_CFG)
+                fig.update_yaxes(rangemode="tozero")
+                st.plotly_chart(style_fig(fig, 286, bm=58), width="stretch", config=PLOT_CFG)
     with _mb:
         with st.container(border=True):
-            card_title("🔄 ترکیب تراکنش‌ها", "کل تاریخ · حجم ریالی" if not DEMO else "حجم ریالی")
+            card_title("ترکیب تراکنش‌ها", "کل تاریخ · حجم ریالی" if not DEMO else "حجم ریالی", icon="refresh")
             _tx = F["tx_types"]
             if _tx.empty:
                 empty_state("تراکنشی ثبت نشده.")
             else:
                 _tx_lbls = [_TX_TYPES.get(str(t), (str(t),))[0] for t in _tx["type"]]
                 _tx_clrs = [_TX_TYPES.get(str(t), (str(t), "#6b7280", "#f1f5f9"))[1] for t in _tx["type"]]
-                fig = go.Figure(go.Pie(
-                    labels=_tx_lbls, values=to_float_series(_tx["volume"]), hole=.58,
-                    marker=dict(colors=_tx_clrs, line=dict(color="#fff", width=2)),
-                    textinfo="percent+label", textfont=dict(family=FONT, size=11),
-                    hovertemplate="<b>%{label}</b>: %{value:,}<extra></extra>",
-                ))
-                st.plotly_chart(style_fig(fig, 280, legend=False, lm=12), width="stretch", config=PLOT_CFG)
+                fig = donut_fig(
+                    _tx_lbls, to_float_series(_tx["volume"]), _tx_clrs,
+                    center_top=fa(len(_tx)), center_sub="نوع تراکنش",
+                    h=286, unit_label="ریال", legend=True, bm=64,
+                )
+                st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
 
     # ── Wallet balance trend ──
     with st.container(border=True):
         _wt = F["wallet_trend"]
         _wnet = to_float_series(_wt["net"]) if not _wt.empty else pd.Series(dtype=float)
         if _wt.empty or _wnet.abs().sum() == 0:
-            card_title("💹 جریان نقدی کیف‌پول")
+            card_title("جریان نقدی کیف‌پول", icon="activity")
             empty_state("واریز یا برداشتی در این بازه ثبت نشده.")
         else:
             _wb = _wnet / 10.0
             _wd, _wu = unit_of(float(_wb.abs().max()))
-            card_title("💹 جریان نقدی خالص روزانه", f"{_wu} · واریز منهای برداشت")
+            card_title("جریان نقدی خالص روزانه", f"{_wu} · واریز منهای برداشت", icon="activity")
             _jx2, _jt2 = jalali_x_ticks(_wt["d"])
             _y = _wb / _wd
             fig = go.Figure(go.Bar(
@@ -2264,20 +2579,20 @@ elif tab == "مالی":
             fig.update_layout(barcornerradius=4)
             fig.update_xaxes(tickmode="array", tickvals=_jx2, ticktext=_jt2)
             fa_axis(fig, float(_y.abs().max()), "y", allow_neg=bool((_y < 0).any()))
-            st.plotly_chart(style_fig(fig, 220), width="stretch", config=PLOT_CFG)
+            st.plotly_chart(style_fig(fig, 226), width="stretch", config=PLOT_CFG)
 
     # ── Monthly table + export ──
     if not _mdf.empty:
         with st.container(border=True):
-            _mh1, _mh2 = st.columns([4, 1])
+            _mh1, _mh2 = st.columns([4, 1], vertical_alignment="center")
             with _mh1:
-                card_title("📋 جدول درآمد ماهانه")
+                card_title("جدول درآمد ماهانه", icon="list")
             with _mh2:
                 _exp_fin = _mdf.copy()
                 _exp_fin.columns = ["ماه", "درآمد (ریال)", "تعداد سفارش"]
                 st.download_button(
-                    "⬇ CSV", df_csv(_exp_fin), "monthly_revenue.csv", "text/csv",
-                    key="dl_fin", use_container_width=True,
+                    "خروجی CSV", df_csv(_exp_fin), "monthly_revenue.csv", "text/csv",
+                    key="dl_fin", use_container_width=True, icon=":material/download:",
                 )
             _rows_fin = ""
             for _, _r in _mdf.iterrows():
@@ -2297,10 +2612,9 @@ elif tab == "مالی":
 # ═══════════════════════════════════════════════════════════════════════════════
 # PAGE — تحویل و حمل (Delivery operations)
 # ═══════════════════════════════════════════════════════════════════════════════
-elif tab == "تحویل و حمل":
+elif tab == "تحویل":
     st.markdown(
-        '<p style="color:#6b7280;font-size:.86rem;margin:.2rem 0 1.1rem;font-weight:500">'
-        'چرخه‌ی محموله از ثبت بارنامه تا تأیید تحویل — مهلت‌ها، تأخیرها و عودت به مبدأ</p>',
+        '<p class="page-sub">چرخه‌ی محموله از ثبت بارنامه تا تأیید تحویل — مهلت‌ها، تأخیرها و عودت به مبدأ</p>',
         unsafe_allow_html=True,
     )
     with st.spinner("بارگذاری داده تحویل..."):
@@ -2313,101 +2627,88 @@ elif tab == "تحویل و حمل":
     _fn = DL["funnel"]
     _dl_delivered = _fn["delivered"] or 1
     _dl_cards = (
-        kpi_html("🚚", "linear-gradient(135deg,#4f46e5,#6366f1)", "rgba(79,70,229,.36)",
-                 fa(_fn["registered"]), "بارنامه ثبت‌شده", None) +
-        kpi_html("✅", "linear-gradient(135deg,#059669,#10b981)", "rgba(5,150,105,.34)",
-                 fa(_fn["delivered"]), "تحویل تأییدشده", None) +
-        kpi_html("⏰", "linear-gradient(135deg,#d97706,#f59e0b)", "rgba(217,119,6,.32)",
-                 fa(round(DL["on_time"] / _dl_delivered * 100, 1)) + "٪", "تحویل در مهلت", None) +
-        kpi_html("⌛", "linear-gradient(135deg,#e11d48,#f43f5e)", "rgba(225,29,72,.30)",
-                 fa(DL["expired"]), "مهلت گذشته بدون تأیید", None) +
-        kpi_html("↩️", "linear-gradient(135deg,#9f1239,#e11d48)", "rgba(159,18,57,.30)",
-                 fa(DL["returned"]), "عودت به مبدأ", None)
+        kpi_html("truck", "indigo", fa(_fn["registered"]), "بارنامه ثبت‌شده", unit="محموله") +
+        kpi_html("check_circle", "green", fa(_fn["delivered"]), "تحویل تأییدشده", unit="محموله") +
+        kpi_html("clock", "amber", fa(round(DL["on_time"] / _dl_delivered * 100, 1)), "تحویل در مهلت", unit="درصد از تحویل") +
+        kpi_html("hourglass", "rose", fa(DL["expired"]), "مهلت گذشته بدون تأیید", unit="محموله") +
+        kpi_html("undo", "rose", fa(DL["returned"]), "عودت به مبدأ", unit="محموله")
     )
     st.markdown(
-        f'<div class="kpi-grid" style="grid-template-columns:repeat(5,1fr)">{_dl_cards}</div>',
+        f'<div class="kpi-grid" style="grid-template-columns:repeat(5,minmax(0,1fr))">{_dl_cards}</div>',
         unsafe_allow_html=True,
     )
 
     if DL["expired"] > 0:
-        st.markdown(
-            f'<div class="alert-warn">⌛ <b>{fa(DL["expired"])}</b> محموله رسیده ولی مهلت تأییدشان '
-            'گذشته و نه تحویل خورده‌اند نه عودت — این‌ها در برزخ‌اند و تسویه‌شان راه نمی‌افتد.</div>',
-            unsafe_allow_html=True,
+        alert_box(
+            "warn", "hourglass",
+            f'<b>{fa(DL["expired"])}</b> محموله رسیده ولی مهلت تأییدشان گذشته و نه تحویل خورده‌اند نه عودت — تسویه‌ی آن‌ها متوقف می‌ماند.',
         )
 
     _d1, _d2 = st.columns([3, 2])
     with _d1:
         with st.container(border=True):
-            card_title("🔀 قیف چرخه‌ی حمل", "ثبت بارنامه ← رسیدن راننده ← تأیید تحویل")
+            card_title("قیف چرخه‌ی حمل", "ثبت بارنامه ← رسیدن راننده ← تأیید تحویل", icon="git_merge")
             st.markdown(funnel_html([
                 ("بارنامه ثبت‌شده", _fn["registered"], "#4f46e5"),
-                ("راننده رسیده",    _fn["arrived"],    "#0891b2"),
-                ("تحویل تأییدشده",  _fn["delivered"],  "#10b981"),
+                ("راننده رسیده",    _fn["arrived"],    "#0284c7"),
+                ("تحویل تأییدشده",  _fn["delivered"],  "#059669"),
             ]), unsafe_allow_html=True)
     with _d2:
         with st.container(border=True):
-            card_title("⏱️ میانگین زمان هر مرحله", "ساعت")
-
-            def _dl_mini(label, value, color):
-                st.markdown(
-                    '<div style="display:flex;justify-content:space-between;align-items:baseline;'
-                    'padding:.7rem 0;border-bottom:1px solid #f1f2f6">'
-                    f'<span style="color:#6b7280;font-size:.82rem;font-weight:600">{label}</span>'
-                    f'<b style="color:{color};font-size:1.15rem">{value}</b></div>',
-                    unsafe_allow_html=True)
-
-            _dl_mini("ثبت بارنامه تا رسیدن راننده", f'{fa(DL["avg_to_arrive"])} ساعت', "#4f46e5")
-            _dl_mini("رسیدن تا تأیید خریدار", f'{fa(DL["avg_to_confirm"])} ساعت', "#0891b2")
-            _dl_mini("تحویل در مهلت", fa(DL["on_time"]), "#16a34a")
-            _dl_mini("تحویل با تأخیر", fa(DL["late"]), "#e11d48")
+            card_title("میانگین زمان هر مرحله", "ساعت", icon="clock")
+            mini_row("ثبت بارنامه تا رسیدن راننده", f'{fa(DL["avg_to_arrive"])} ساعت', "#4f46e5")
+            mini_row("رسیدن تا تأیید خریدار", f'{fa(DL["avg_to_confirm"])} ساعت', "#0284c7")
+            mini_row("تحویل در مهلت", fa(DL["on_time"]), "#059669")
+            mini_row("تحویل با تأخیر", fa(DL["late"]), "#e11d48")
 
     _d3, _d4 = st.columns([2, 1])
     with _d3:
         with st.container(border=True):
             _tr = DL["trend"]
             if _tr.empty or _tr["delivered"].sum() == 0:
-                card_title("📈 روند تحویل روزانه")
+                card_title("روند تحویل روزانه", icon="trending_up")
                 empty_state("تحویلی در این بازه ثبت نشده.")
             else:
-                card_title("📈 روند تحویل روزانه", "تعداد محموله")
+                card_title("روند تحویل روزانه", "تعداد محموله", icon="trending_up")
                 _jx3, _jt3 = jalali_x_ticks(_tr["d"])
                 fig = go.Figure(go.Scatter(
                     x=_tr["d"], y=_tr["delivered"], mode="lines",
-                    fill="tozeroy", fillcolor="rgba(16,185,129,.12)",
-                    line=dict(color="#10b981", width=2.5, shape="spline"),
+                    fill="tozeroy", fillcolor="rgba(5,150,105,.07)",
+                    line=dict(color="#059669", width=2.2, shape="spline"),
                     hovertemplate="<b>%{x|%Y/%m/%d}</b><br>%{y} محموله<extra></extra>",
                 ))
                 fig.update_xaxes(tickmode="array", tickvals=_jx3, ticktext=_jt3)
                 fa_axis(fig, float(_tr["delivered"].max()), "y")
-                st.plotly_chart(style_fig(fig, 250), width="stretch", config=PLOT_CFG)
+                fig.update_yaxes(rangemode="tozero")
+                st.plotly_chart(style_fig(fig, 260), width="stretch", config=PLOT_CFG)
     with _d4:
         with st.container(border=True):
-            card_title("📲 اعلام رسیدن از کجا آمد؟")
+            card_title("اعلام رسیدن از کجا آمد؟", icon="smartphone")
             _src = DL["sources"]
             if _src.empty:
                 empty_state("اعلام رسیدنی ثبت نشده.")
             else:
                 _sl = [ARRIVAL_SRC.get(str(x), (str(x), "#6b7280"))[0] for x in _src["arrival_source"]]
                 _sc = [ARRIVAL_SRC.get(str(x), (str(x), "#6b7280"))[1] for x in _src["arrival_source"]]
-                fig = go.Figure(go.Pie(
-                    labels=_sl, values=_src["count"], hole=.58,
-                    marker=dict(colors=_sc, line=dict(color="#fff", width=2)),
-                    textinfo="percent+label", textfont=dict(family=FONT, size=11),
-                    hovertemplate="<b>%{label}</b>: %{value}<extra></extra>",
-                ))
-                st.plotly_chart(style_fig(fig, 250, lm=12), width="stretch", config=PLOT_CFG)
+                fig = donut_fig(
+                    _sl, _src["count"], _sc,
+                    center_top=fa(int(to_float_series(_src["count"]).sum())),
+                    center_sub="اعلام رسیدن",
+                    h=260, unit_label="محموله", legend=True, bm=50,
+                )
+                st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
 
     _pend = DL["pending"]
     if not _pend.empty:
         with st.container(border=True):
-            _ph1, _ph2 = st.columns([4, 1])
+            _ph1, _ph2 = st.columns([4, 1], vertical_alignment="center")
             with _ph1:
-                card_title("⏳ محموله‌های منتظر تأیید تحویل",
-                           "مرتب بر اساس نزدیک‌ترین مهلت — منفی یعنی مهلت گذشته")
+                card_title("محموله‌های منتظر تأیید تحویل",
+                           "مرتب بر اساس نزدیک‌ترین مهلت — منفی یعنی مهلت گذشته",
+                           icon="hourglass")
             with _ph2:
-                st.download_button("⬇ CSV", df_csv(_pend), "pending_deliveries.csv", "text/csv",
-                                   key="dl_pending", use_container_width=True)
+                st.download_button("خروجی CSV", df_csv(_pend), "pending_deliveries.csv", "text/csv",
+                                   key="dl_pending", use_container_width=True, icon=":material/download:")
             _prows = ""
             for _, _x in _pend.head(50).iterrows():
                 _hl_raw = _x["hours_left"]
@@ -2442,10 +2743,9 @@ elif tab == "تحویل و حمل":
 # ═══════════════════════════════════════════════════════════════════════════════
 # PAGE — بدهی و تسویه (Debt & settlement)
 # ═══════════════════════════════════════════════════════════════════════════════
-elif tab == "بدهی و تسویه":
+elif tab == "بدهی":
     st.markdown(
-        '<p style="color:#6b7280;font-size:.86rem;margin:.2rem 0 1.1rem;font-weight:500">'
-        'دفتر بدهی، سقف اعتبار، چرخه‌ی خسارت عودت و وجوه معلقِ تسویه</p>',
+        '<p class="page-sub">دفتر بدهی، سقف اعتبار، چرخه‌ی خسارت عودت و وجوه معلقِ تسویه</p>',
         unsafe_allow_html=True,
     )
     with st.spinner("بارگذاری داده بدهی..."):
@@ -2457,39 +2757,27 @@ elif tab == "بدهی و تسویه":
 
     _hl = DB["holds"]
     _db_cards = (
-        kpi_html("🧾", "linear-gradient(135deg,#e11d48,#f43f5e)", "rgba(225,29,72,.32)",
-                 fa_money(DB["total_debt"]), "کل بدهی جاری", None) +
-        kpi_html("👤", "linear-gradient(135deg,#d97706,#f59e0b)", "rgba(217,119,6,.32)",
-                 fa(DB["debtors_count"]), "کاربر بدهکار", None) +
-        kpi_html("🚫", "linear-gradient(135deg,#9f1239,#be123c)", "rgba(159,18,57,.30)",
-                 fa(DB["over_limit"]), "عبور از سقف اعتبار", None) +
-        kpi_html("🏭", "linear-gradient(135deg,#7c3aed,#8b5cf6)", "rgba(124,58,237,.30)",
-                 fa_money(_hl["supplier_debt"]), "بدهی معلق تأمین‌کننده", None) +
-        kpi_html("💠", "linear-gradient(135deg,#0891b2,#06b6d4)", "rgba(8,145,178,.30)",
-                 fa_money(_hl["supplier_vat"]), "مالیات امانی معلق", None) +
-        kpi_html("↩️", "linear-gradient(135deg,#059669,#10b981)", "rgba(5,150,105,.32)",
-                 fa_money(_hl["buyer_refund"]), "استرداد معلق خریدار", None)
+        kpi_money_html("receipt", "rose", DB["total_debt"], "کل بدهی جاری") +
+        kpi_html("user", "amber", fa(DB["debtors_count"]), "کاربر بدهکار", unit="کاربر") +
+        kpi_html("ban", "rose", fa(DB["over_limit"]), "عبور از سقف اعتبار", unit="کاربر") +
+        kpi_money_html("factory", "violet", _hl["supplier_debt"], "بدهی معلق تأمین‌کننده") +
+        kpi_money_html("lock", "cyan", _hl["supplier_vat"], "مالیات امانی معلق") +
+        kpi_money_html("undo", "green", _hl["buyer_refund"], "استرداد معلق خریدار")
     )
     st.markdown(f'<div class="kpi-grid">{_db_cards}</div>', unsafe_allow_html=True)
 
     if DB["over_limit"] > 0:
-        st.markdown(
-            f'<div class="alert-danger">🚫 <b>{fa(DB["over_limit"])}</b> کاربر از سقف اعتبارش عبور کرده — '
-            'ثبت سفارش و درخواست برداشت برایشان مسدود است تا بدهی تسویه شود.</div>',
-            unsafe_allow_html=True,
+        alert_box(
+            "danger", "ban",
+            f'<b>{fa(DB["over_limit"])}</b> کاربر از سقف اعتبارش عبور کرده است — ثبت سفارش و درخواست برداشت تا تسویه‌ی بدهی مسدود است.',
         )
 
-    st.markdown(
-        '<div class="infobox">'
-        '<b>🧾 بدهی از کجا می‌آید؟</b><br>'
-        '<b>اضافه‌بار باسکول</b> وقتی وزن واقعی از وزن سفارش بیشتر درآید و خریدار مابه‌التفاوت '
-        'را نپردازد؛ <b>خسارت عودت</b> فقط پس از تأیید خریدار ساخته می‌شود (تأیید بک‌آفیس '
-        'به‌تنهایی بدهی نمی‌سازد)؛ <b>کسری باسکول</b> از سمت تأمین‌کننده. '
-        'تنها نویسنده‌ی <b>debt_balance</b> سرویس <b>DebtEngine</b> است و هر تغییر یک ردیفِ '
-        'تغییرناپذیر در <b>debt_entries</b> می‌گذارد — پس جمعِ دفتر همیشه باید با موجودیِ '
-        'بدهی بخواند.'
-        '</div>',
-        unsafe_allow_html=True,
+    info_box(
+        "receipt", "بدهی از کجا می‌آید؟",
+        '<b>اضافه‌بار باسکول</b> وقتی وزن واقعی از وزن سفارش بیشتر درآید و خریدار مابه‌التفاوت را نپردازد؛ '
+        '<b>خسارت عودت</b> فقط پس از تأیید خریدار ساخته می‌شود (تأیید بک‌آفیس به‌تنهایی بدهی نمی‌سازد)؛ '
+        '<b>کسری باسکول</b> از سمت تأمین‌کننده. تنها نویسنده‌ی <b>debt_balance</b> سرویس <b>DebtEngine</b> است '
+        'و هر تغییر یک ردیفِ تغییرناپذیر در <b>debt_entries</b> می‌گذارد — پس جمع دفتر همیشه باید با موجودی بدهی بخواند.',
     )
 
     _b1, _b2 = st.columns([3, 2])
@@ -2499,14 +2787,14 @@ elif tab == "بدهی و تسویه":
             _t_inc = to_float_series(_tr["incurred"]) if not _tr.empty else pd.Series(dtype=float)
             _t_rep = to_float_series(_tr["repaid"]) if not _tr.empty else pd.Series(dtype=float)
             if _tr.empty or (_t_inc.sum() + _t_rep.sum()) == 0:
-                card_title("📉 بدهی ایجادشده در برابر بازپرداخت")
+                card_title("بدهی ایجادشده در برابر بازپرداخت", icon="trending_down")
                 empty_state("در این بازه ردیفی در دفتر بدهی ثبت نشده.")
             else:
                 _inc = _t_inc / 10.0
                 _rep = _t_rep / 10.0
                 _t_max = float(max(_inc.max(), _rep.max()))
                 _dv, _du = unit_of(_t_max)
-                card_title("📉 بدهی ایجادشده در برابر بازپرداخت", _du)
+                card_title("بدهی ایجادشده در برابر بازپرداخت", _du, icon="trending_down")
                 _jx4, _jt4 = jalali_x_ticks(_tr["d"])
                 fig = go.Figure()
                 fig.add_bar(x=_tr["d"], y=_inc / _dv, name="بدهی جدید",
@@ -2516,28 +2804,27 @@ elif tab == "بدهی و تسویه":
                 fig.update_layout(barmode="relative", barcornerradius=4)
                 fig.update_xaxes(tickmode="array", tickvals=_jx4, ticktext=_jt4)
                 fa_axis(fig, _t_max / _dv, "y", allow_neg=True)
-                st.plotly_chart(style_fig(fig, 260, legend=True), width="stretch", config=PLOT_CFG)
+                st.plotly_chart(style_fig(fig, 270, legend=True), width="stretch", config=PLOT_CFG)
     with _b2:
         with st.container(border=True):
-            card_title("🗂️ ترکیب دفتر بدهی", "حجم ریالی در بازه")
+            card_title("ترکیب دفتر بدهی", "حجم ریالی در بازه", icon="layers")
             _en = DB["entries"]
             if _en.empty:
                 empty_state("ردیفی ثبت نشده.")
             else:
                 _el = [DEBT_TYPES.get(str(t), (str(t),))[0] for t in _en["type"]]
                 _ec = [DEBT_TYPES.get(str(t), (str(t), "#6b7280"))[1] for t in _en["type"]]
-                fig = go.Figure(go.Pie(
-                    labels=_el, values=to_float_series(_en["amount"]), hole=.58,
-                    marker=dict(colors=_ec, line=dict(color="#fff", width=2)),
-                    textinfo="percent+label", textfont=dict(family=FONT, size=11),
-                    hovertemplate="<b>%{label}</b>: %{value:,}<extra></extra>",
-                ))
-                st.plotly_chart(style_fig(fig, 260, lm=12), width="stretch", config=PLOT_CFG)
+                fig = donut_fig(
+                    _el, to_float_series(_en["amount"]), _ec,
+                    center_top=fa(len(_en)), center_sub="نوع ردیف",
+                    h=270, unit_label="ریال", legend=True, bm=64,
+                )
+                st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
 
     # ── چرخه‌ی خسارت عودت ──
     with st.container(border=True):
-        card_title("↩️ چرخه‌ی خسارت عودت",
-                   "بک‌آفیس تأیید می‌کند ← خریدار تأیید می‌کند (اینجا بدهی ساخته می‌شود) ← تسویه")
+        card_title("چرخه‌ی خسارت عودت",
+                   "بک‌آفیس ← تأیید خریدار (ایجاد بدهی) ← تسویه", icon="undo")
         _dm = DB["damages"]
         if _dm.empty:
             empty_state("خسارتی ثبت نشده.")
@@ -2548,13 +2835,13 @@ elif tab == "بدهی و تسویه":
                 _row = _dm[_dm["state"] == _st_key].iloc[0]
                 with _c:
                     st.markdown(
-                        f'<div style="border:1px solid {_st_clr}33;background:{_st_clr}0d;'
-                        'border-radius:14px;padding:.85rem .7rem;text-align:center">'
-                        f'<div style="font-size:.74rem;font-weight:700;color:{_st_clr};'
-                        f'margin-bottom:.45rem">{_st_lbl}</div>'
-                        f'<div style="font-size:1.45rem;font-weight:800;color:#0b1220;'
-                        f'line-height:1.1">{fa(int(_row["count"]))}</div>'
-                        f'<div style="font-size:.72rem;color:#6b7280;margin-top:.35rem">'
+                        f'<div style="border:1px solid {_st_clr}33;background:{_st_clr}0a;'
+                        'border-radius:10px;padding:.8rem .65rem;text-align:center">'
+                        f'<div style="font-size:.72rem;font-weight:600;color:{_st_clr};'
+                        f'margin-bottom:.4rem">{_st_lbl}</div>'
+                        f'<div style="font-size:1.38rem;font-weight:700;color:#0f172a;'
+                        f'font-variant-numeric:tabular-nums;line-height:1.1">{fa(int(_row["count"]))}</div>'
+                        f'<div style="font-size:.7rem;color:#64748b;margin-top:.32rem">'
                         f'{fa_money(float(_row["amount"]))}</div></div>',
                         unsafe_allow_html=True,
                     )
@@ -2562,15 +2849,15 @@ elif tab == "بدهی و تسویه":
     # ── بدهکاران ──
     _debtors = DB["debtors"]
     if _debtors.empty:
-        empty_state("هیچ کاربری بدهی جاری ندارد.", icon="🧾")
+        empty_state("هیچ کاربری بدهی جاری ندارد.", icon="receipt")
     else:
         with st.container(border=True):
-            _dh1, _dh2 = st.columns([4, 1])
+            _dh1, _dh2 = st.columns([4, 1], vertical_alignment="center")
             with _dh1:
-                card_title("👤 بدهکاران", f"{fa(len(_debtors))} کاربر — مرتب بر اساس مبلغ بدهی")
+                card_title("بدهکاران", f"{fa(len(_debtors))} کاربر — مرتب بر اساس مبلغ بدهی", icon="user")
             with _dh2:
-                st.download_button("⬇ CSV", df_csv(_debtors), "debtors.csv", "text/csv",
-                                   key="dl_debtors", use_container_width=True)
+                st.download_button("خروجی CSV", df_csv(_debtors), "debtors.csv", "text/csv",
+                                   key="dl_debtors", use_container_width=True, icon=":material/download:")
             _drows = ""
             for _, _x in _debtors.head(60).iterrows():
                 _bal = to_float(_x["debt_balance"])
@@ -2601,10 +2888,9 @@ elif tab == "بدهی و تسویه":
 # ═══════════════════════════════════════════════════════════════════════════════
 # PAGE — Behavior & Search
 # ═══════════════════════════════════════════════════════════════════════════════
-elif tab == "رفتار و جستجو":
+elif tab == "رفتار":
     st.markdown(
-        '<p style="color:#6b7280;font-size:.86rem;margin:.2rem 0 1.1rem;font-weight:500">'
-        'تحلیل رفتار کاربران، جستجوها و گلوگاه‌های تبدیل — در بازه‌ی انتخابی</p>',
+        '<p class="page-sub">تحلیل رفتار کاربران، جستجوها و گلوگاه‌های تبدیل — در بازه‌ی انتخابی</p>',
         unsafe_allow_html=True,
     )
     with st.spinner("بارگذاری..."):
@@ -2615,28 +2901,24 @@ elif tab == "رفتار و جستجو":
             _ERRORS.extend(_e)
 
     cards = (
-        kpi_html("🔎", "linear-gradient(135deg,#4f46e5,#6366f1)", "rgba(79,70,229,.34)",
-                 fa(B["searches_total"]), "کل جستجوها", None) +
-        kpi_html("🚫", "linear-gradient(135deg,#e11d48,#f43f5e)", "rgba(225,29,72,.32)",
-                 fa(B["zero_rate"]) + "٪", "جستجوی بدون‌نتیجه", None) +
-        kpi_html("🛒", "linear-gradient(135deg,#d97706,#f59e0b)", "rgba(217,119,6,.32)",
-                 fa(B["abandon_rate"]) + "٪", "رهاسازی سبد", None) +
-        kpi_html("🎯", "linear-gradient(135deg,#059669,#10b981)", "rgba(5,150,105,.32)",
-                 fa(B["view_purchase"]) + "٪", "بازدید → خرید", None)
+        kpi_html("search", "indigo", fa(B["searches_total"]), "کل جستجوها", unit="جستجو") +
+        kpi_html("ban", "rose", fa(B["zero_rate"]), "جستجوی بدون‌نتیجه", unit="درصد از جستجوها") +
+        kpi_html("shopping_cart", "amber", fa(B["abandon_rate"]), "رهاسازی سبد", unit="درصد از سبدها") +
+        kpi_html("target", "green", fa(B["view_purchase"]), "بازدید → خرید", unit="درصد تبدیل")
     )
-    st.markdown(f'<div class="kpi-grid" style="grid-template-columns:repeat(4,1fr)">{cards}</div>',
+    st.markdown(f'<div class="kpi-grid" style="grid-template-columns:repeat(4,minmax(0,1fr))">{cards}</div>',
                 unsafe_allow_html=True)
     if B.get("search_since"):
-        st.caption(f"🔎 جستجوها فقط {fa(SEARCH_RETENTION_DAYS)} روز نگه‌داری می‌شوند؛ آمارِ جستجو "
+        st.caption(f"جستجوها فقط {fa(SEARCH_RETENTION_DAYS)} روز نگه‌داری می‌شوند؛ آمار جستجو "
                    f"از {j_label(B['search_since'], 'full')} است، نه از ابتدای بازه.")
     if not DEMO:
         st.caption(
-            "⏱️ توجه: جستجو، سبد و سفارش بر مبنای روز تهران محاسبه می‌شوند، ولی شاخص «بازدید → خرید» "
+            "توجه: جستجو، سبد و سفارش بر مبنای روز تهران محاسبه می‌شوند، ولی شاخص «بازدید → خرید» "
             "از `product_view_daily.view_date` / `DATE(viewed_at)` به UTC می‌خواند."
         )
 
     with st.container(border=True):
-        card_title("📈 حجم جستجوی روزانه")
+        card_title("حجم جستجوی روزانه", icon="trending_up")
         tr = B["trend"]
         _tr_cnt = to_float_series(tr["count"]) if not tr.empty else pd.Series(dtype=float)
         if tr.empty or _tr_cnt.sum() == 0:
@@ -2644,17 +2926,20 @@ elif tab == "رفتار و جستجو":
         else:
             fig = go.Figure(go.Scatter(
                 x=tr["d"], y=_tr_cnt, mode="lines",
-                fill="tozeroy", fillcolor="rgba(79,70,229,.08)",
-                line=dict(color="#4f46e5", width=2.5, shape="spline"),
+                fill="tozeroy", fillcolor="rgba(79,70,229,.06)",
+                line=dict(color="#4f46e5", width=2.2, shape="spline"),
                 hovertemplate="<b>%{x|%Y/%m/%d}</b><br>%{y} جستجو<extra></extra>",
             ))
+            _jx_b, _jt_b = jalali_x_ticks(tr["d"])
+            fig.update_xaxes(tickmode="array", tickvals=_jx_b, ticktext=_jt_b)
             fa_axis(fig, float(_tr_cnt.max()), "y")
-            st.plotly_chart(style_fig(fig, 220), width="stretch", config=PLOT_CFG)
+            fig.update_yaxes(rangemode="tozero")
+            st.plotly_chart(style_fig(fig, 226), width="stretch", config=PLOT_CFG)
 
     s1, s2 = st.columns(2)
     with s1:
         with st.container(border=True):
-            card_title("🔥 پرتکرارترین جستجوها", "تقاضای فعال")
+            card_title("پرتکرارترین جستجوها", "تقاضای فعال", icon="flame")
             tp = B["top"]
             if tp.empty:
                 empty_state("داده‌ای موجود نیست.")
@@ -2666,15 +2951,15 @@ elif tab == "رفتار و جستجو":
                     x=tp["count"], y=tp["q"], orientation="h",
                     marker=dict(color="#4f46e5"),
                     text=[fa(to_int(v)) for v in tp["count"]], textposition="auto",
-                    textfont=dict(color="#fff", family=FONT, size=11),
+                    textfont=dict(color="#ffffff", family=FONT, size=11),
                     hovertemplate="<b>%{y}</b><br>%{x} بار<extra></extra>",
                 ))
                 fig.update_layout(barcornerradius=6)
                 fa_axis(fig, float(tp["count"].max()), "x")
-                st.plotly_chart(style_fig(fig, 280, lm=150), width="stretch", config=PLOT_CFG)
+                st.plotly_chart(style_fig(fig, 280, lm=145), width="stretch", config=PLOT_CFG)
     with s2:
         with st.container(border=True):
-            card_title("⚠️ جستجوهای بدون‌نتیجه", "شکاف موجودی / تقاضا")
+            card_title("جستجوهای بدون‌نتیجه", "شکاف موجودی / تقاضا", icon="alert_triangle")
             zr = B["zero"]
             if zr.empty:
                 st.success("هیچ جستجوی بدون‌نتیجه‌ای ثبت نشده.")
@@ -2697,26 +2982,19 @@ elif tab == "رفتار و جستجو":
 # ═══════════════════════════════════════════════════════════════════════════════
 # PAGE — Cohort Retention
 # ═══════════════════════════════════════════════════════════════════════════════
-elif tab == "نگه‌داشت مشتری":
+elif tab == "نگه‌داشت":
     st.markdown(
-        '<p style="color:#6b7280;font-size:.86rem;margin:.2rem 0 1.1rem;font-weight:500">'
-        'نرخ بازگشت مشتری بر اساس ماه اولین خرید (Cohort Retention) — درصد مشتریانِ هر گروه که در ماه‌های بعد دوباره خرید کرده‌اند</p>',
+        '<p class="page-sub">نرخ بازگشت مشتری بر اساس ماه اولین خرید (Cohort Retention) — درصد مشتریانِ هر گروه که در ماه‌های بعد دوباره خرید کرده‌اند</p>',
         unsafe_allow_html=True,
     )
 
-    # ── Manager-friendly explanation ──
-    st.markdown(
-        '<div class="infobox">'
-        '<b>📖 این جدول چه می‌گوید؟</b><br>'
-        'هر <b>ردیف = گروهی از مشتریان</b> که اولین خریدشان در همان ماه بوده (مثلاً «فروردین»).<br>'
-        'هر <b>ستون = چند ماه بعد از اولین خرید</b> است (ماه ۰ = همان ماه اول، ماه ۱ = ماه بعد، ...).<br>'
-        'عدد درون هر خانه = <b>چند درصد از آن گروه در آن ماه دوباره خرید کرده‌اند.</b><br>'
-        '— رنگ <b>تیره‌تر = بازگشت بیشتر</b> — رنگ <b>روشن‌تر = ریزش بیشتر</b>.<br>'
-        '<b>مثال:</b> اگر فروردین / ماه ۳ عدد ۴۵٪ باشد، یعنی ۴۵٪ از مشتریانی که برای اول‌بار '
-        'در فروردین خرید کردند، در تیرماه هم برگشتند و خرید کردند.<br>'
-        '<b>نرخ نگه‌داشت ماه ۱ زیر ۳۰٪ نشانه هشدار است</b> — باید روی تجربه کاربری اولین خرید کار کرد.'
-        '</div>',
-        unsafe_allow_html=True,
+    info_box(
+        "book_open", "این جدول چه می‌گوید؟",
+        'هر <b>ردیف = گروهی از مشتریان</b> که اولین خریدشان در همان ماه بوده (مثلاً «فروردین»). '
+        'هر <b>ستون = چند ماه بعد از اولین خرید</b> است (ماه ۰ = ماه اول، ماه ۱ = ماه بعد، ...). '
+        'عدد درون هر خانه نشان می‌دهد چند درصد از آن گروه دوباره خرید کرده‌اند '
+        '(رنگ تیره‌تر = بازگشت بیشتر). '
+        '<b>نرخ نگه‌داشت ماه ۱ زیر ۳۰٪ نشانه هشدار است</b> — باید روی تجربه‌ی اولین خرید کار کرد.',
     )
 
     with st.spinner("محاسبه کوهورت..."):
@@ -2727,10 +3005,10 @@ elif tab == "نگه‌داشت مشتری":
             _ERRORS.extend(_e)
 
     if ret.empty:
-        empty_state("برای محاسبه نگه‌داشت، حداقل به چند ماه سفارش موفق نیاز است (یا حالت داده نمونه را روشن کن).", icon="🗓️")
+        empty_state("برای محاسبه نگه‌داشت، حداقل به چند ماه سفارش موفق نیاز است (یا حالت داده نمونه را روشن کن).", icon="calendar")
     else:
         with st.container(border=True):
-            card_title("🗓️ ماتریس نگه‌داشت کوهورت", "درصد بازگشت")
+            card_title("ماتریس نگه‌داشت کوهورت", "درصد بازگشت", icon="calendar")
             z = ret.values.astype(float)
             x_cols = list(ret.columns)
             ylab = [f"{c}  ({fa(to_int(sz))})" for c, sz in zip(ret.index, sizes)]
@@ -2754,10 +3032,10 @@ elif tab == "نگه‌داشت مشتری":
             ))
             fig.update_layout(annotations=annotations)
             fig.update_yaxes(autorange="reversed")
-            st.plotly_chart(style_fig(fig, 340, lm=140), width="stretch", config=PLOT_CFG)
+            st.plotly_chart(style_fig(fig, 325, lm=135, bm=44), width="stretch", config=PLOT_CFG)
 
         with st.container(border=True):
-            card_title("📉 منحنی میانگین نگه‌داشت", "میانگین همهٔ کوهورت‌ها")
+            card_title("منحنی میانگین نگه‌داشت", "میانگین همه‌ی کوهورت‌ها", icon="trending_down")
             mean_ret = ret.mean(axis=0, skipna=True)
             fig = go.Figure(go.Scatter(
                 x=list(ret.columns), y=mean_ret.values, mode="lines+markers",
@@ -2774,10 +3052,9 @@ elif tab == "نگه‌داشت مشتری":
 # ═══════════════════════════════════════════════════════════════════════════════
 # PAGE 2 — Inventory
 # ═══════════════════════════════════════════════════════════════════════════════
-elif tab == "موجودی انبار":
+elif tab == "موجودی":
     st.markdown(
-        '<p style="color:#6b7280;font-size:.86rem;margin:.2rem 0 1.1rem;font-weight:500">'
-        'پیش‌بینی تقاضای ۷ روز آینده — به‌صورت خودکار هر شب بروزرسانی می‌شود</p>',
+        '<p class="page-sub">پیش‌بینی تقاضای ۷ روز آینده — به‌صورت خودکار هر شب بروزرسانی می‌شود</p>',
         unsafe_allow_html=True,
     )
 
@@ -2789,22 +3066,22 @@ elif tab == "موجودی انبار":
             _ERRORS.extend(_e)
 
     if inv.empty:
-        empty_state("هنوز پیش‌بینی موجودی محاسبه نشده — job PredictInventoryNeeds را اجرا کن (یا حالت داده نمونه را روشن کن).", icon="📦")
+        empty_state("هنوز پیش‌بینی موجودی محاسبه نشده — job PredictInventoryNeeds را اجرا کن (یا حالت داده نمونه را روشن کن).", icon="package")
     else:
         PRI = {
-            "critical": ("بحرانی", "linear-gradient(135deg,#e11d48,#f43f5e)", "rgba(225,29,72,.3)", "#be123c", "#ffe4e6"),
-            "high":     ("بالا",   "linear-gradient(135deg,#d97706,#f59e0b)", "rgba(217,119,6,.3)", "#b45309", "#fef3c7"),
-            "normal":   ("معمولی", "linear-gradient(135deg,#4f46e5,#6366f1)", "rgba(79,70,229,.3)", "#3730a3", "#e0e7ff"),
-            "low":      ("پایین",  "linear-gradient(135deg,#059669,#10b981)", "rgba(5,150,105,.3)", "#15803d", "#dcfce7"),
+            "critical": ("بحرانی", "rose",   "#be123c", "#ffe4e6"),
+            "high":     ("بالا",   "amber",  "#b45309", "#fef3c7"),
+            "normal":   ("معمولی", "indigo", "#3730a3", "#e0e7ff"),
+            "low":      ("پایین",  "green",  "#15803d", "#dcfce7"),
         }
 
         counts = inv["priority"].value_counts().to_dict()
         cards = "".join(
-            kpi_html("📦", PRI[key][1], PRI[key][2], fa(counts.get(key, 0)), f"اولویت {PRI[key][0]}", None)
+            kpi_html("package", PRI[key][1], fa(counts.get(key, 0)), f"اولویت {PRI[key][0]}", unit="قلم کالا")
             for key in ["critical", "high", "normal", "low"]
         )
         st.markdown(
-            f'<div class="kpi-grid" style="grid-template-columns:repeat(4,1fr)">{cards}</div>',
+            f'<div class="kpi-grid" style="grid-template-columns:repeat(4,minmax(0,1fr))">{cards}</div>',
             unsafe_allow_html=True,
         )
 
@@ -2820,14 +3097,14 @@ elif tab == "موجودی انبار":
         fdf["تقاضای_۷_روز"] = to_float_series(fdf["تقاضای_۷_روز"])
 
         with st.container(border=True):
-            card_title("📊 تقاضای پیش‌بینی‌شده به تفکیک محصول")
+            card_title("تقاضای پیش‌بینی‌شده به تفکیک محصول", icon="bar_chart")
             fig = go.Figure()
             for key in ["critical", "high", "normal", "low"]:
                 d = fdf[fdf["priority"] == key]
                 if not d.empty:
                     fig.add_trace(go.Bar(
                         name=PRI[key][0], y=d["محصول"], x=d["تقاضای_۷_روز"], orientation="h",
-                        marker=dict(color=PRI[key][3]),
+                        marker=dict(color=PRI[key][2]),
                         hovertemplate="<b>%{y}</b><br>تقاضا: %{x}<extra></extra>",
                     ))
             fig.update_layout(barmode="stack", barcornerradius=6,
@@ -2835,23 +3112,23 @@ elif tab == "موجودی انبار":
             if not fdf.empty:
                 tot_by_prod = float(fdf.groupby("محصول")["تقاضای_۷_روز"].sum().max())
                 fa_axis(fig, tot_by_prod, "x")
-            st.plotly_chart(style_fig(fig, max(320, 30 * len(fdf)), legend=True, lm=155, tm=34),
+            st.plotly_chart(style_fig(fig, max(320, 30 * len(fdf)), legend=True, lm=148, tm=34),
                             width="stretch", config=PLOT_CFG)
 
-        st.markdown("<div style='height:.4rem'></div>", unsafe_allow_html=True)
+        st.markdown("<div style='height:.35rem'></div>", unsafe_allow_html=True)
 
         with st.container(border=True):
-            _ih1, _ih2 = st.columns([4, 1])
+            _ih1, _ih2 = st.columns([4, 1], vertical_alignment="center")
             with _ih1:
-                card_title("📋 جدول کامل موجودی")
+                card_title("جدول کامل موجودی", icon="list")
             with _ih2:
                 st.download_button(
-                    "⬇ CSV", df_csv(fdf.drop(columns=["priority"])), "inventory.csv", "text/csv",
-                    key="dl_inv", use_container_width=True,
+                    "خروجی CSV", df_csv(fdf.drop(columns=["priority"])), "inventory.csv", "text/csv",
+                    key="dl_inv", use_container_width=True, icon=":material/download:",
                 )
             rows = ""
             for _, x in fdf.iterrows():
-                lbl, _, _, fg, bg = PRI.get(x["priority"], ("—", "", "", "#475569", "#f1f5f9"))
+                lbl, _, fg, bg = PRI.get(x["priority"], ("—", "", "#475569", "#f1f5f9"))
                 pill = f'<span class="pill" style="color:{fg};background:{bg}">{lbl}</span>'
                 rows += (
                     f"<tr><td>{escape_html(_safe_text(x['محصول']))}</td>"
@@ -2876,10 +3153,9 @@ elif tab == "موجودی انبار":
 # ═══════════════════════════════════════════════════════════════════════════════
 # PAGE — بازگشت مشتری (Win-Back)
 # ═══════════════════════════════════════════════════════════════════════════════
-elif tab == "بازگشت مشتری":
+elif tab == "بازگشت":
     st.markdown(
-        '<p style="color:#6b7280;font-size:.86rem;margin:.2rem 0 1.1rem;font-weight:500">'
-        'شناسایی مشتریانی که ریزش کرده یا در معرض ریزش هستند، توضیح مکانیزم «دلتنگتیم» و اقدامات بازگشت</p>',
+        '<p class="page-sub">شناسایی مشتریانی که ریزش کرده یا در معرض ریزش هستند، مکانیزم «دلتنگتیم» و اقدامات بازگشت</p>',
         unsafe_allow_html=True,
     )
     with st.spinner("بارگذاری..."):
@@ -2891,40 +3167,27 @@ elif tab == "بازگشت مشتری":
 
     # ── KPI cards ──
     cards = (
-        kpi_html("⚠️", "linear-gradient(135deg,#d97706,#f59e0b)", "rgba(217,119,6,.32)",
-                 fa(WB["counts"].get("at_risk", 0)), "در معرض ریزش", None) +
-        kpi_html("😴", "linear-gradient(135deg,#e11d48,#f43f5e)", "rgba(225,29,72,.32)",
-                 fa(WB["counts"].get("hibernating", 0)), "خواب‌رفته", None) +
-        kpi_html("💔", "linear-gradient(135deg,#9f1239,#be123c)", "rgba(159,18,57,.32)",
-                 fa(WB["counts"].get("lost", 0)), "ازدست‌رفته", None) +
-        kpi_html("💰", "linear-gradient(135deg,#4f46e5,#6366f1)", "rgba(79,70,229,.34)",
-                 fa_money(WB["total_value"]), "ارزش کل CLV در خطر", None)
+        kpi_html("alert_triangle", "amber", fa(WB["counts"].get("at_risk", 0)), "در معرض ریزش", unit="مشتری") +
+        kpi_html("moon", "rose", fa(WB["counts"].get("hibernating", 0)), "خواب‌رفته", unit="مشتری") +
+        kpi_html("user_x", "rose", fa(WB["counts"].get("lost", 0)), "ازدست‌رفته", unit="مشتری") +
+        kpi_money_html("wallet", "indigo", WB["total_value"], "ارزش کل CLV در خطر")
     )
     st.markdown(
-        f'<div class="kpi-grid" style="grid-template-columns:repeat(4,1fr)">{cards}</div>',
+        f'<div class="kpi-grid" style="grid-template-columns:repeat(4,minmax(0,1fr))">{cards}</div>',
         unsafe_allow_html=True,
     )
 
-    # ── Mechanism explanation ──
-    st.markdown(
-        '<div class="infobox">'
-        '<b>📲 مکانیزم «دلتنگتیم» چطور کار می‌کند؟</b><br>'
-        'هر روز job <b>CalculateCustomerRfm</b> روی تمام مشتریان اجرا می‌شود و بر اساس '
-        '<b>R</b>ecency (آخرین خرید)، <b>F</b>requency (تعداد خرید) و <b>M</b>onetary (ارزش خرید) '
-        'هر کاربر را در یکی از ۷ سگمنت می‌گذارد.<br>'
-        'اگر مشتری از <b>«قهرمانان» یا «وفادار»</b> به '
-        '<b>«در معرض ریزش» یا «خواب‌رفته» یا «ازدست‌رفته»</b> تغییر سگمنت دهد، '
-        'رویداد <b>CustomerSegmentChanged</b> فیر می‌شود و لیسنر <b>SendWinBackOffer</b> '
-        'یک کوپن تخفیف <b>۱۰٪ برای ۲ ماه</b> برای آن مشتری می‌سازد و ارسال می‌کند.<br>'
-        '<b>این دقیقاً همان کاری است که اسنپ‌فود، دیجی‌کالا و سایر پلتفرم‌ها می‌کنند</b> — '
-        'پیامک «دلتنگتیم» وقتی ارسال می‌شود که کاربر از «فعال» به «غیرفعال» shift کند، نه به‌صورت دستی.'
-        '</div>',
-        unsafe_allow_html=True,
+    info_box(
+        "refresh", "مکانیزم «دلتنگتیم» چطور کار می‌کند؟",
+        'هر روز job <b>CalculateCustomerRfm</b> بر اساس <b>R</b>ecency (آخرین خرید)، <b>F</b>requency (تعداد خرید) و <b>M</b>onetary (ارزش خرید) '
+        'هر کاربر را در یکی از ۷ سگمنت می‌گذارد. اگر مشتری از <b>«قهرمانان» یا «وفادار»</b> به '
+        '<b>«در معرض ریزش»، «خواب‌رفته» یا «ازدست‌رفته»</b> تغییر سگمنت دهد، رویداد <b>CustomerSegmentChanged</b> '
+        'اجرا می‌شود و لیسنر <b>SendWinBackOffer</b> یک کوپن تخفیف <b>۱۰٪ دوماهه</b> برای او ارسال می‌کند.',
     )
 
     # ── Segment guide ──
     with st.container(border=True):
-        card_title("🗺️ راهنمای سگمنت‌های RFM", "دسته‌بندی کامل مشتریان و اقدام پیشنهادی")
+        card_title("راهنمای سگمنت‌های RFM", "دسته‌بندی کامل مشتریان و اقدام پیشنهادی", icon="map")
         guide_html = (
             '<div class="guide-tbl">'
             '<div class="guide-head">'
@@ -2946,46 +3209,41 @@ elif tab == "بازگشت مشتری":
     wb_customers = WB["customers"]
 
     if wb_customers.empty:
-        empty_state("هیچ مشتری در معرض ریزش شناسایی نشده — ابتدا job CalculateCustomerRfm را اجرا کن یا حالت نمونه را روشن کن.", icon="🎉")
+        empty_state("هیچ مشتری در معرض ریزش شناسایی نشده — ابتدا job CalculateCustomerRfm را اجرا کن یا حالت نمونه را روشن کن.", icon="check_circle")
     else:
         # ── Recency distribution bar ──
         with st.container(border=True):
-            card_title("📊 توزیع روزهای غیبت مشتریان در خطر")
+            card_title("توزیع روزهای غیبت مشتریان در خطر", icon="bar_chart")
             bin_lbl = ["زیر ۶۰ روز", "۶۰–۹۰ روز", "۹۰–۱۲۰ روز", "۱۲۰–۱۸۰ روز", "۱۸۰–۳۶۵ روز", "بالای ۱ سال"]
             bin_clr = ["#f59e0b", "#fb923c", "#ef4444", "#dc2626", "#be123c", "#9f1239"]
             cnts = bucket_counts(wb_customers["recency_days"], [60, 90, 120, 180, 365])
             fig = go.Figure(go.Bar(
                 x=bin_lbl, y=cnts, marker=dict(color=bin_clr),
                 text=[fa(c) for c in cnts], textposition="auto",
-                textfont=dict(color="#fff", family=FONT, size=12),
+                textfont=dict(color="#ffffff", family=FONT, size=11),
                 hovertemplate="<b>%{x}</b><br>%{y} مشتری<extra></extra>",
             ))
-            fig.update_layout(barcornerradius=8)
+            fig.update_layout(barcornerradius=6)
             fa_axis(fig, max(cnts) if any(cnts) else 1, "y")
-            st.plotly_chart(style_fig(fig, 240, lm=60, bm=60), width="stretch", config=PLOT_CFG)
+            st.plotly_chart(style_fig(fig, 240, lm=54, bm=56), width="stretch", config=PLOT_CFG)
 
         # ── Segment pie ──
         with st.container(border=True):
-            card_title("🥧 ترکیب سگمنت‌های در خطر")
-            # از شمارنده‌ی بدون LIMIT، نه از فهرستِ ۲۰۰تایی
+            card_title("ترکیب سگمنت‌های در خطر", icon="pie_chart")
             seg_counts = pd.Series({s: n for s, n in WB["counts"].items() if n}, dtype=int)
             seg_lbls = [WINBACK_SEGS.get(s, (s,))[0] for s in seg_counts.index]
             seg_clrs = [WINBACK_SEGS.get(s, (s, "#6b7280", "#f1f5f9"))[1] for s in seg_counts.index]
-            fig = go.Figure(go.Pie(
-                labels=seg_lbls, values=seg_counts.values, hole=.6,
-                marker=dict(colors=seg_clrs, line=dict(color="#fff", width=2)),
-                textinfo="percent+label", textfont=dict(family=FONT, size=12),
-                hovertemplate="<b>%{label}</b>: %{value}<extra></extra>",
-            ))
             total_wb = int(seg_counts.sum())
-            fig.update_layout(annotations=[dict(
-                text=fa(total_wb), x=.5, y=.5,
-                font=dict(size=20, color="#0b1220", family=FONT), showarrow=False)])
-            st.plotly_chart(style_fig(fig, 280, legend=False, lm=12), width="stretch", config=PLOT_CFG)
+            fig = donut_fig(
+                seg_lbls, seg_counts.values, seg_clrs,
+                center_top=fa(total_wb), center_sub="مشتری در خطر",
+                h=280, unit_label="مشتری", legend=True, bm=52,
+            )
+            st.plotly_chart(fig, width="stretch", config=PLOT_CFG)
 
         # ── Customer list table ──
         with st.container(border=True):
-            card_title("👥 لیست مشتریان نیازمند بازگشت", f"{fa(len(wb_customers))} مشتری — مرتب بر اساس روزهای غیبت")
+            card_title("لیست مشتریان نیازمند بازگشت", f"{fa(len(wb_customers))} مشتری — مرتب بر اساس روزهای غیبت", icon="users")
             rows = ""
             for _, x in wb_customers.head(60).iterrows():
                 seg_key = str(x["segment"])
@@ -3017,102 +3275,76 @@ elif tab == "بازگشت مشتری":
 # ═══════════════════════════════════════════════════════════════════════════════
 # PAGE — رهاسازی سبد (Cart Abandonment Recovery)
 # ═══════════════════════════════════════════════════════════════════════════════
-elif tab == "رهاسازی سبد":
+elif tab == "سبد رها":
     st.markdown(
-        '<p style="color:#6b7280;font-size:.86rem;margin:.2rem 0 1.1rem;font-weight:500">'
-        'سبدهای خریدی که ساخته شده‌اند اما به سفارش تبدیل نشده‌اند — فرصت بازیابی فروش با کد تخفیف</p>',
+        '<p class="page-sub">سبدهای خریدی که ساخته شده‌اند اما به سفارش تبدیل نشده‌اند — فرصت بازیابی فروش با کد تخفیف</p>',
         unsafe_allow_html=True,
     )
     with st.spinner("بارگذاری..."):
         if DEMO:
-            AB = demo_abandonment()
+            AB = demo_abandonment(G_START, G_END)
         else:
             AB, _e = real_abandonment(G_START, G_END)
             _ERRORS.extend(_e)
 
     # ── KPI cards ──
     _ab_cards = (
-        kpi_html("🛒", "linear-gradient(135deg,#d97706,#f59e0b)", "rgba(217,119,6,.32)",
-                 fa(AB["abandoned"]), "سبد رهاشده", None) +
-        kpi_html("📉", "linear-gradient(135deg,#e11d48,#f43f5e)", "rgba(225,29,72,.30)",
-                 fa(AB["abandon_rate"]) + "٪", "نرخ رهاسازی", None) +
-        kpi_html("💸", "linear-gradient(135deg,#7c3aed,#8b5cf6)", "rgba(124,58,237,.30)",
-                 fa_money(AB["lost_value"]), "ارزش از‌دست‌رفته", None) +
-        kpi_html("♻️", "linear-gradient(135deg,#059669,#10b981)", "rgba(5,150,105,.32)",
-                 fa_money(AB["recoverable"]), "قابل بازیابی (≈۱۰٪)", None)
+        kpi_html("shopping_cart", "amber", fa(AB["abandoned"]), "سبد رهاشده", unit="سبد") +
+        kpi_html("trending_down", "rose", fa(AB["abandon_rate"]), "نرخ رهاسازی", unit="درصد از کل سبدها") +
+        kpi_money_html("coins", "violet", AB["lost_value"], "ارزش از‌دست‌رفته") +
+        kpi_money_html("refresh", "green", AB["recoverable"], "قابل بازیابی (≈۱۰٪)")
     )
     st.markdown(
-        f'<div class="kpi-grid" style="grid-template-columns:repeat(4,1fr)">{_ab_cards}</div>',
+        f'<div class="kpi-grid" style="grid-template-columns:repeat(4,minmax(0,1fr))">{_ab_cards}</div>',
         unsafe_allow_html=True,
     )
 
-    # ── Mechanism explanation ──
-    st.markdown(
-        '<div class="infobox">'
-        '<b>🛒 سبد رهاشده چیست و چطور بازیابی می‌شود؟</b><br>'
-        'سبدی که مهلت پارکش تمام شده و به سفارش تبدیل نشده. بک‌اند پیش از حذفِ '
-        'سبدِ منقضی، اسنپ‌شات کاملش را در جدول <b>abandoned_carts</b> ثبت می‌کند — '
-        'همان چیزی که این تب می‌خواند.<br>'
-        '<b>مکانیزم پیشنهادی بازیابی:</b> یک job شبانه این سبدها را پیدا می‌کند، '
-        'برای صاحب سبد یک <b>کد تخفیف شخصی</b> می‌سازد (با همان '
-        '<b>CouponService</b> که در «بازگشت مشتری» استفاده می‌شود) و پیامک '
-        '«سبد خریدت منتظرته + ۱۰٪ تخفیف» می‌فرستد.<br>'
-        '<b>تفاوت با «بازگشت مشتری»:</b> آنجا مشتریِ قدیمیِ غیرفعال را هدف می‌گیریم؛ '
-        'اینجا کاربری که <b>همین حالا</b> قصد خرید داشته ولی نهایی نکرده — نرخ تبدیلِ '
-        'این گروه معمولاً بسیار بالاتر است چون تمایل خریدش تازه است.'
-        '</div>',
-        unsafe_allow_html=True,
+    info_box(
+        "shopping_cart", "سبد رهاشده چیست و چطور بازیابی می‌شود؟",
+        'سبدی که مهلت پارکش تمام شده و به سفارش تبدیل نشده. بک‌اند پیش از حذف سبد منقضی، اسنپ‌شات کاملش را در جدول '
+        '<b>abandoned_carts</b> ثبت می‌کند. با ارسال کد تخفیف شخصی (از طریق <b>CouponService</b>) می‌توان بخشی از این تقاضای تازه را بازیابی کرد.',
     )
 
     ab_carts = AB["carts"]
     if ab_carts.empty:
-        empty_state("هیچ سبد رهاشده‌ای یافت نشد — یا همه سبدها تبدیل شده‌اند، یا حالت نمونه را روشن کن.", icon="🛒")
+        empty_state("هیچ سبد رهاشده‌ای یافت نشد — یا همه سبدها تبدیل شده‌اند، یا حالت نمونه را روشن کن.", icon="shopping_cart")
     else:
         # ── distribution by idle time + value ──
         _c1, _c2 = st.columns([3, 2])
         with _c1:
             with st.container(border=True):
-                card_title("⏱️ مدت گذشته از انقضای سبد",
-                           "هرچه تازه‌تر، شانس بازیابی بیشتر")
+                card_title("مدت گذشته از انقضای سبد",
+                           "هرچه تازه‌تر، شانس بازیابی بیشتر", icon="clock")
                 _lbl = ["زیر ۱ روز", "۱–۳ روز", "۳–۷ روز", "۱–۲ هفته", "بیش از ۲ هفته"]
-                _clr = ["#16a34a", "#f59e0b", "#fb923c", "#ef4444", "#9f1239"]
+                _clr = ["#059669", "#f59e0b", "#fb923c", "#ef4444", "#9f1239"]
                 _cnt = bucket_counts(ab_carts["hours_since"], [24, 72, 168, 336])
                 fig = go.Figure(go.Bar(
                     x=_lbl, y=_cnt, marker=dict(color=_clr),
                     text=[fa(c) for c in _cnt], textposition="auto",
-                    textfont=dict(color="#fff", family=FONT, size=12),
+                    textfont=dict(color="#ffffff", family=FONT, size=11),
                     hovertemplate="<b>%{x}</b><br>%{y} سبد<extra></extra>",
                 ))
-                fig.update_layout(barcornerradius=8)
+                fig.update_layout(barcornerradius=6)
                 fa_axis(fig, max(_cnt) if any(_cnt) else 1, "y")
                 st.plotly_chart(style_fig(fig, 260, bm=56), width="stretch", config=PLOT_CFG)
         with _c2:
             with st.container(border=True):
-                card_title("💰 شاخص‌های کلیدی")
-
-                def _ab_mini(label, value, color):
-                    st.markdown(
-                        '<div style="display:flex;justify-content:space-between;align-items:baseline;'
-                        'padding:.7rem 0;border-bottom:1px solid #f1f2f6">'
-                        f'<span style="color:#6b7280;font-size:.82rem;font-weight:600">{label}</span>'
-                        f'<b style="color:{color};font-size:1.15rem">{value}</b></div>',
-                        unsafe_allow_html=True)
-
-                _ab_mini("میانگین ارزش هر سبد رهاشده", fa_money(AB["avg_value"]), "#7c3aed")
-                _ab_mini("سفارش‌های ثبت‌شده در بازه", fa(AB["placed"]), "#16a34a")
-                _ab_mini("سبدهای رهاشده در بازه", fa(AB["abandoned"]), "#e11d48")
-                _ab_mini("کل سبدهای به‌نتیجه‌رسیده و رهاشده", fa(AB["total_carts"]), "#4f46e5")
-                _ab_mini("برآورد بازیابی با کوپن", fa_money(AB["recoverable"]), "#16a34a")
+                card_title("شاخص‌های کلیدی", icon="bar_chart")
+                mini_row("میانگین ارزش سبد رهاشده", fa_money(AB["avg_value"]), "#7c3aed")
+                mini_row("سفارش‌های ثبت‌شده در بازه", fa(AB["placed"]), "#059669")
+                mini_row("سبدهای رهاشده در بازه", fa(AB["abandoned"]), "#e11d48")
+                mini_row("کل سبدهای بازه", fa(AB["total_carts"]), "#4f46e5")
+                mini_row("برآورد بازیابی با کوپن", fa_money(AB["recoverable"]), "#059669")
 
         # ── abandoned carts table ──
         with st.container(border=True):
-            _th1, _th2 = st.columns([4, 1])
+            _th1, _th2 = st.columns([4, 1], vertical_alignment="center")
             with _th1:
-                card_title("🛒 سبدهای رهاشده", f"{fa(len(ab_carts))} سبد — مرتب بر اساس ارزش")
+                card_title("سبدهای رهاشده", f"{fa(len(ab_carts))} سبد — مرتب بر اساس ارزش", icon="shopping_cart")
             with _th2:
                 st.download_button(
-                    "⬇ CSV", df_csv(ab_carts), "abandoned_carts.csv", "text/csv",
-                    key="dl_abandon", use_container_width=True,
+                    "خروجی CSV", df_csv(ab_carts), "abandoned_carts.csv", "text/csv",
+                    key="dl_abandon", use_container_width=True, icon=":material/download:",
                 )
             rows = ""
             for _, x in ab_carts.head(60).iterrows():
@@ -3155,41 +3387,29 @@ elif tab == "تأمین‌کننده":
             _ERRORS.extend(_e)
 
     k = S["kpis"]
-    G = {
-        "indigo": ("linear-gradient(135deg,#4f46e5,#6366f1)", "rgba(79,70,229,.38)"),
-        "green":  ("linear-gradient(135deg,#059669,#10b981)", "rgba(5,150,105,.34)"),
-        "cyan":   ("linear-gradient(135deg,#0891b2,#06b6d4)", "rgba(8,145,178,.34)"),
-        "violet": ("linear-gradient(135deg,#7c3aed,#8b5cf6)", "rgba(124,58,237,.34)"),
-        "rose":   ("linear-gradient(135deg,#e11d48,#f43f5e)", "rgba(225,29,72,.32)"),
-        "amber":  ("linear-gradient(135deg,#d97706,#f59e0b)", "rgba(217,119,6,.32)"),
-    }
     _t = S["trend"]
     _tp_ser = to_float_series(_t["payout"]) if not _t.empty else pd.Series(dtype=float)
-    _spk = spark_svg((_tp_ser / 10.0).tolist(), "#10b981") if not _t.empty else ""
+    _spk = spark_svg((_tp_ser / 10.0).tolist(), "#059669", h=22) if not _t.empty else ""
     cards = (
-        kpi_html("🏭", *G["indigo"], fa(k["approved"]),          "تأمین‌کننده فعال",   None) +
-        kpi_html("💵", *G["green"],  fa_money(k["payout"]),      "تسویه در بازه",      None, _spk) +
-        kpi_html("⏳", *G["amber"],  fa(k["pending"]),           "در صف تأیید",        None) +
-        kpi_html("🧾", *G["cyan"],   fa(k["awaiting_doc_o"]),    "منتظر سند مؤدیان",   None) +
-        kpi_html("⚠️", *G["rose"],   fa_money(k["debt"]),        "بدهی باز",           None) +
-        kpi_html("🔒", *G["violet"], fa_money(k["vat_pending"]), "مالیات معلق",        None)
+        kpi_html("factory", "indigo", fa(k["approved"]), "تأمین‌کننده فعال", unit="تأمین‌کننده", show_foot=True) +
+        kpi_money_html("coins", "green", k["payout"], "تسویه در بازه", spark=_spk, show_foot=True) +
+        kpi_html("hourglass", "amber", fa(k["pending"]), "در صف تأیید", unit="پروفایل", show_foot=True) +
+        kpi_html("receipt", "cyan", fa(k["awaiting_doc_o"]), "منتظر سند مؤدیان", unit="سفارش", show_foot=True) +
+        kpi_money_html("alert_triangle", "rose", k["debt"], "بدهی باز", show_foot=True) +
+        kpi_money_html("lock", "violet", k["vat_pending"], "مالیات معلق", show_foot=True)
     )
     st.markdown(f'<div class="kpi-grid">{cards}</div>', unsafe_allow_html=True)
 
-    # مالیاتِ معلق پولِ قفل‌شده است، نه درآمد — تا سندِ O نیاید در `balance_hold`
-    # می‌ماند و تأمین‌کننده نمی‌تواند برداشتش کند.
     if k["awaiting_doc_o"] > 0:
-        st.markdown(
-            f'<div class="alert-warn">🧾 <b>{fa(k["awaiting_doc_o"])}</b> سفارشِ تسویه‌شده هنوز '
-            f'سندِ مؤدیانِ تأمین‌کننده (سند O) نگرفته — تا آن زمان '
-            f'<b>{fa_money(k["vat_pending"])}</b> مالیات در کیف پول قفل می‌ماند و قابلِ برداشت نیست.</div>',
-            unsafe_allow_html=True,
+        alert_box(
+            "warn", "receipt",
+            f'<b>{fa(k["awaiting_doc_o"])}</b> سفارش تسویه‌شده هنوز سند مؤدیان (سند O) نگرفته — تا آن زمان '
+            f'<b>{fa_money(k["vat_pending"])}</b> مالیات در کیف‌پول قفل می‌ماند و قابل برداشت نیست.',
         )
     if k["open_requests"] > 0:
-        st.markdown(
-            f'<div class="alert-warn">📨 <b>{fa(k["open_requests"])}</b> درخواستِ بازِ تأمین‌کننده '
-            f'در صفِ بک‌آفیس منتظرِ بررسی است.</div>',
-            unsafe_allow_html=True,
+        alert_box(
+            "warn", "inbox",
+            f'<b>{fa(k["open_requests"])}</b> درخواست باز تأمین‌کننده در صف بک‌آفیس منتظر بررسی است.',
         )
 
     # ── Row A: payout trend (wide) + onboarding funnel ──
@@ -3197,25 +3417,26 @@ elif tab == "تأمین‌کننده":
     with a1:
         with st.container(border=True):
             if _t.empty or _tp_ser.sum() == 0:
-                card_title("💵 روند تسویه با تأمین‌کننده")
+                card_title("روند تسویه با تأمین‌کننده", icon="coins")
                 empty_state("در این بازه هیچ سفارشی تسویه نشده است.")
             else:
                 yt = _tp_ser / 10.0                         # toman
                 div, unit = unit_of(float(yt.max()))
-                card_title("💵 روند تسویه با تأمین‌کننده", f"مبنا: تاریخ تسویه باسکول · {unit}")
+                card_title("روند تسویه با تأمین‌کننده", f"مبنا: تاریخ تسویه باسکول · {unit}", icon="coins")
                 fig = go.Figure()
                 fig.add_trace(go.Scatter(
                     x=_t["d"], y=yt / div, mode="lines", name="پرداختی",
-                    line=dict(color="#10b981", width=2.4, shape="spline"),
-                    fill="tozeroy", fillcolor="rgba(16,185,129,.12)",
+                    line=dict(color="#059669", width=2.2, shape="spline"),
+                    fill="tozeroy", fillcolor="rgba(5,150,105,.07)",
                 ))
                 _jx, _jt = jalali_x_ticks(_t["d"])
                 fig.update_xaxes(tickmode="array", tickvals=_jx, ticktext=_jt)
                 fa_axis(fig, float((yt / div).max()), "y")
+                fig.update_yaxes(rangemode="tozero")
                 st.plotly_chart(style_fig(fig, 260), width="stretch", config=PLOT_CFG)
     with a2:
         with st.container(border=True):
-            card_title("🏭 وضعیت تأمین‌کننده‌ها")
+            card_title("وضعیت تأمین‌کننده‌ها", icon="factory")
             f = S["funnel"]
             total = max(sum(f.values()), 1)
             rows = ""
@@ -3242,10 +3463,15 @@ elif tab == "تأمین‌کننده":
     with st.container(border=True):
         top = S["top"]
         if top.empty:
-            card_title("🏆 تأمین‌کننده‌های برتر")
+            card_title("تأمین‌کننده‌های برتر", icon="award")
             empty_state("در این بازه تسویه‌ای ثبت نشده است.")
         else:
-            card_title("🏆 تأمین‌کننده‌های برتر", "بر اساس مبلغِ خالصِ پرداختی در بازه")
+            _sh1, _sh2 = st.columns([4, 1], vertical_alignment="center")
+            with _sh1:
+                card_title("تأمین‌کننده‌های برتر", "بر اساس مبلغ خالص پرداختی در بازه", icon="award")
+            with _sh2:
+                st.download_button("خروجی CSV", df_csv(top), "suppliers.csv", "text/csv",
+                                   key="dl_sup_top", use_container_width=True, icon=":material/download:")
             rows = ""
             for _, x in top.iterrows():
                 _w = to_float(x["weight"])
@@ -3261,8 +3487,6 @@ elif tab == "تأمین‌کننده":
                 f'</tr></thead><tbody>{rows}</tbody></table>',
                 unsafe_allow_html=True,
             )
-            st.download_button("⬇ CSV", df_csv(top), "suppliers.csv", "text/csv",
-                               key="dl_sup_top", use_container_width=True)
 
     # ── Row C: request queue + Doc-O aging ──
     c1, c2 = st.columns(2)
@@ -3270,10 +3494,10 @@ elif tab == "تأمین‌کننده":
         with st.container(border=True):
             reqs = S["requests"]
             if reqs.empty:
-                card_title("📨 صف درخواست‌ها")
-                empty_state("درخواستِ بازی وجود ندارد.", "✅")
+                card_title("صف درخواست‌ها", icon="inbox")
+                empty_state("درخواست بازی وجود ندارد.", icon="check_circle")
             else:
-                card_title("📨 صف درخواست‌ها", "قدیمی‌ترین بالا")
+                card_title("صف درخواست‌ها", "قدیمی‌ترین بالا", icon="inbox")
                 rows = ""
                 for _, x in reqs.iterrows():
                     label, color = SUP_REQ_TYPES.get(
@@ -3304,10 +3528,10 @@ elif tab == "تأمین‌کننده":
         with st.container(border=True):
             aging = S["aging"]
             if aging.empty:
-                card_title("🧾 منتظر سند مؤدیان")
-                empty_state("همه‌ی سفارش‌های تسویه‌شده سند دارند.", "✅")
+                card_title("منتظر سند مؤدیان", icon="receipt")
+                empty_state("همه‌ی سفارش‌های تسویه‌شده سند دارند.", icon="check_circle")
             else:
-                card_title("🧾 منتظر سند مؤدیان", "مالیاتِ قفل‌شده تا ارسالِ سند O")
+                card_title("منتظر سند مؤدیان", "مالیات قفل‌شده تا ارسال سند O", icon="receipt")
                 rows = ""
                 for _, x in aging.iterrows():
                     _d = to_int(x["days_open"])
@@ -3340,8 +3564,9 @@ if not DEMO and _ERRORS:
         if _pair not in _seen:
             _seen.append(_pair)
     with st.expander(
-        f"⚠️ {fa(len(_seen), sep=False)} خطای فنی هنگام خواندن داده — برای رفع اشکال",
+        f"{fa(len(_seen), sep=False)} خطای فنی هنگام خواندن داده — برای رفع اشکال",
         expanded=False,
+        icon=":material/warning:",
     ):
         st.caption(
             "بخش‌های زیر به‌جای داده، خالی نمایش داده شدند — جزئیات کامل در لاگ سرور ثبت شده است."

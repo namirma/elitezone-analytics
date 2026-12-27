@@ -75,6 +75,13 @@ class TestNumericAndFormatting(unittest.TestCase):
         for bad in (None, float("nan"), float("inf"), Decimal("Infinity")):
             self.assertEqual(core.fa_money(bad), "—")
 
+    def test_split_money(self):
+        self.assertEqual(core.split_money(0), ("۰", "تومان"))
+        self.assertEqual(core.split_money(Decimal("125000000")), ("۱۲.۵", "میلیون تومان"))
+        self.assertEqual(core.split_money(53_000_000_000), ("۵.۳", "میلیارد تومان"))
+        self.assertEqual(core.split_money(None), ("—", ""))
+        self.assertEqual(core.split_money(float("nan")), ("—", ""))
+
     def test_pct(self):
         self.assertEqual(core.pct(120, 100), 20.0)
         self.assertEqual(core.pct(0, -100), 100.0)  # uses abs(prev)
@@ -317,8 +324,8 @@ class TestAppCompilationAndDemoSmoke(unittest.TestCase):
         from streamlit.testing.v1 import AppTest
 
         tabs = [
-            "داشبورد", "مالی", "تحویل و حمل", "بدهی و تسویه", "تأمین‌کننده",
-            "رفتار و جستجو", "نگه‌داشت مشتری", "موجودی انبار", "بازگشت مشتری", "رهاسازی سبد",
+            "داشبورد", "مالی", "تحویل", "بدهی", "تأمین‌کننده",
+            "رفتار", "نگه‌داشت", "موجودی", "بازگشت", "سبد رها",
         ]
         at = AppTest.from_file(str(ROOT / "app.py"), default_timeout=30)
         at.run()
@@ -353,6 +360,116 @@ class TestAppCompilationAndDemoSmoke(unittest.TestCase):
         sig_params = inspect.signature(pymysql.connections.Connection.__init__).parameters
         for arg in ("connect_timeout", "read_timeout", "write_timeout", "init_command", "ssl"):
             self.assertIn(arg, sig_params, msg=f"PyMySQL missing connect_arg {arg!r}")
+
+
+class TestDemoMathematicalCoherence(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import types
+        from unittest.mock import patch
+
+        src = (ROOT / "app.py").read_text(encoding="utf-8")
+        marker = "# Top bar"
+        idx = src.index(marker)
+        prefix = src[:idx]
+
+        fake_st = types.ModuleType("streamlit")
+        fake_st.set_page_config = lambda **kw: None
+        fake_st.markdown = lambda *a, **kw: None
+        fake_st.cache_data = lambda *a, **kw: (lambda fn: fn)
+        fake_st.cache_resource = lambda fn: fn
+        fake_st.secrets = {}
+
+        ns: dict = {"__name__": "app_demo_check"}
+        with patch.dict(sys.modules, {"streamlit": fake_st}):
+            exec(compile(prefix, str(ROOT / "app.py"), "exec"), ns)
+        cls.ns = ns
+
+    def test_dashboard_behavior_financial_delivery_abandonment_coherence(self):
+        ranges = [
+            (date(2026, 12, 27), date(2026, 12, 27)),  # 1 day
+            (date(2026, 12, 21), date(2026, 12, 27)),  # 7 days
+            (date(2026, 11, 28), date(2026, 12, 27)),  # 30 days
+            (date(2026, 9, 29), date(2026, 12, 27)),   # 90 days
+            (date(2025, 12, 28), date(2026, 12, 27)),  # 365 days
+        ]
+        demo_dash = self.ns["demo_dashboard"]
+        demo_beh = self.ns["demo_behavior"]
+        demo_fin = self.ns["demo_financial"]
+        demo_del = self.ns["demo_delivery"]
+        demo_abn = self.ns["demo_abandonment"]
+        recovery_rate = self.ns["RECOVERY_RATE"]
+
+        prev_abn = 0
+        prev_del = 0
+        for s, e in ranges:
+            with self.subTest(start=s, end=e):
+                d = demo_dash(s, e)
+                rs = d["revenue_series"]
+                completed_orders = d["kpis"]["orders"][0]
+                revenue_rial = d["kpis"]["revenue"][0]
+
+                self.assertEqual(completed_orders, int(rs["orders"].sum()))
+                self.assertEqual(revenue_rial, int(rs["total"].sum()))
+                self.assertEqual(d["aov"], int(round(revenue_rial / completed_orders)))
+                self.assertEqual(int(d["weekday"]["total"].sum()), revenue_rial)
+
+                fn = d["funnel"]
+                self.assertEqual(fn["orders"], completed_orders)
+                self.assertGreater(fn["carts"], fn["orders"])
+                self.assertGreater(fn["searches"], fn["carts"])
+                self.assertEqual(d["conversion"], round(fn["orders"] / fn["searches"] * 100, 1))
+
+                total_c = d["kpis"]["customers"][0]
+                active_c = d["kpis"]["active"][0]
+                churned_c = d["kpis"]["churned"][0]
+                self.assertEqual(len(d["rfm"]), 7)
+                self.assertEqual(active_c + churned_c, total_c)
+                self.assertEqual(int(d["rfm"]["count"].sum()), total_c)
+                self.assertEqual(d["kpis"]["churn_rate"][0], round(churned_c / total_c * 100, 1))
+
+                os_df = d["order_status"]
+                delivered_cnt = int(os_df.loc[os_df["status"] == "delivered", "count"].iloc[0])
+                self.assertEqual(delivered_cnt, completed_orders)
+                self.assertGreaterEqual(int(os_df["count"].sum()), completed_orders)
+
+                # Behavior aligned with dashboard funnel
+                b = demo_beh(s, e)
+                self.assertEqual(b["searches_total"], fn["searches"])
+                self.assertEqual(int(b["trend"]["count"].sum()), b["searches_total"])
+                self.assertEqual(b["abandon_rate"], round((1 - fn["orders"] / fn["carts"]) * 100, 1))
+
+                # Financial aligned with dashboard revenue
+                f = demo_fin(s, e)
+                self.assertEqual(f["kpis"]["total_rev"], revenue_rial)
+                self.assertEqual(int(f["monthly"]["revenue"].sum()), revenue_rial)
+                self.assertEqual(int(f["monthly"]["orders"].sum()), completed_orders)
+
+                # Delivery scales coherently with date range
+                dl = demo_del(s, e)
+                dl_fn = dl["funnel"]
+                self.assertEqual(dl_fn["delivered"], int(dl["trend"]["delivered"].sum()))
+                self.assertEqual(dl["on_time"] + dl["late"], dl_fn["delivered"])
+                self.assertEqual(dl_fn["arrived"], dl_fn["delivered"] + dl["returned"] + dl["expired"])
+                self.assertGreaterEqual(dl_fn["registered"], dl_fn["arrived"])
+                self.assertEqual(int(dl["sources"]["count"].sum()), dl_fn["arrived"])
+                self.assertGreaterEqual(dl_fn["delivered"], prev_del)
+                prev_del = dl_fn["delivered"]
+
+                # Abandonment scales coherently with date range
+                ab = demo_abn(s, e)
+                self.assertEqual(ab["total_carts"], ab["abandoned"] + ab["placed"])
+                self.assertEqual(ab["abandon_rate"], round(ab["abandoned"] / ab["total_carts"] * 100, 1))
+                self.assertEqual(ab["recoverable"], int(ab["lost_value"] * recovery_rate))
+                if ab["abandoned"] <= 200:
+                    self.assertEqual(len(ab["carts"]), ab["abandoned"])
+                    self.assertEqual(int(ab["carts"]["cart_value"].sum()), ab["lost_value"])
+                self.assertGreaterEqual(ab["abandoned"], prev_abn)
+                prev_abn = ab["abandoned"]
+
+        # Verify default zero-arg call stays backwards-compatible
+        ab_default = demo_abn()
+        self.assertEqual(ab_default["total_carts"], ab_default["abandoned"] + ab_default["placed"])
 
 
 if __name__ == "__main__":

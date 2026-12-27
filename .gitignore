@@ -13,3 +13,9 @@ venv/
 *.tmp
 *.log
 _*.png
+
+# local databases
+*.sqlite
+*.sqlite-wal
+*.sqlite-shm
+*.db

@@ -1,11 +1,15 @@
 # secrets & env
 .streamlit/secrets.toml
 .env
+.env.*
 
 # python
 __pycache__/
 *.pyc
+.venv/
+venv/
 
-# debug artifacts (logs + screenshot dumps)
+# temp & debug artifacts (logs + screenshot dumps)
+*.tmp
 *.log
 _*.png

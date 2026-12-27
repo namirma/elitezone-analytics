@@ -7,7 +7,7 @@ EliteZone Analytics — Professional Data Panel
 فونت: Estedad (لوکال، از طریق static serving)
 """
 
-import html
+import logging
 import math
 
 import streamlit as st
@@ -15,7 +15,42 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 from sqlalchemy import create_engine, text
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, timedelta
+
+from analytics_core import (
+    DOW2IDX,
+    FA_DIGITS as _FA,
+    J_MONTHS,
+    SEARCH_RETENTION_DAYS,
+    TEHRAN_DELTA,
+    WEEK,
+    bucket_counts,
+    build_db_url,
+    compute_cohort_matrix,
+    current_jalali_year_start,
+    df_csv,
+    escape_html,
+    fa,
+    fa_money,
+    forecast_series,
+    format_tick,
+    j_label,
+    jalali_months,
+    jalali_x_ticks,
+    nice_ticks,
+    pct,
+    sanitize_error,
+    search_window,
+    spark_svg,
+    teh,
+    tehran_today,
+    to_float,
+    to_float_series,
+    to_int,
+    trend_html,
+)
+
+logger = logging.getLogger("elitezone.analytics")
 
 # ═══════════════════════════════════════════════════════════════════════════════
 # Page config
@@ -254,47 +289,18 @@ div[data-testid="stButtonGroup"] button[data-testid="stBaseButton-segmented_cont
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
-# Helpers
+# UI Helpers (pure numeric/date/stats helpers live in analytics_core.py)
 # ═══════════════════════════════════════════════════════════════════════════════
-_FA = str.maketrans("0123456789", "۰۱۲۳۴۵۶۷۸۹")
-
-
-def fa(x, sep=True) -> str:
-    if isinstance(x, float) and not float(x).is_integer():
-        s = f"{x:,.1f}" if sep else f"{x:.1f}"
-    else:
-        s = f"{int(x):,}" if sep else f"{int(x)}"
-    return s.replace(",", "٬").translate(_FA)
-
-
-def fa_money(rial, unit=True) -> str:
-    """ریالِ ذخیره‌شده در DB → نمایش فشردهٔ تومان با واحد بعد از عدد: «۱۳۰ هزار تومان».
-    (مقادیر در دیتابیس ریال‌اند؛ پنل برای خوانایی به تومان تبدیل می‌کند.)
-    unit=False فقط خود عدد را برمی‌گرداند."""
-    t = rial / 10
-    if t >= 1_000_000_000:
-        s = f"{fa(round(t / 1_000_000_000, 1))} میلیارد"
-    elif t >= 1_000_000:
-        s = f"{fa(round(t / 1_000_000, 1))} میلیون"
-    elif t >= 1_000:
-        s = f"{fa(round(t / 1_000, 1))} هزار"
-    else:
-        s = fa(int(t))
-    return f"{s} تومان" if unit else s
-
-
-def pct(cur, prev):
-    if not prev:
-        return None
-    return round((cur - prev) / prev * 100, 1)
-
-
-def trend_html(t) -> str:
-    if t is None:
-        return '<span class="kpi-trend flat">—</span>'
-    if t >= 0:
-        return f'<span class="kpi-trend up">▲ {fa(abs(t), sep=False)}٪</span>'
-    return f'<span class="kpi-trend down">▼ {fa(abs(t), sep=False)}٪</span>'
+def _safe_text(val, default: str = "—") -> str:
+    if val is None or (isinstance(val, (float, np.floating)) and math.isnan(float(val))):
+        return default
+    try:
+        if pd.isna(val):
+            return default
+    except (TypeError, ValueError):
+        pass
+    s = str(val)
+    return s if s.strip() != "" else default
 
 
 def kpi_html(icon, grad, shadow, value, label, trend, spark="") -> str:
@@ -307,51 +313,6 @@ def kpi_html(icon, grad, shadow, value, label, trend, spark="") -> str:
         f'<div class="kpi-lbl">{label}</div>'
         f'{spark}</div>'
     )
-
-
-def spark_svg(values, color="#4f46e5", h=34) -> str:
-    """مینی‌نمودار خطیِ درون‌خطی (SVG) برای کارت شاخص — بدون محور، واکنش‌گرا به عرض کارت."""
-    vals = [float(v) for v in values
-            if v is not None and not (isinstance(v, float) and math.isnan(v))]
-    if len(vals) < 2:
-        return ""
-    w, pad = 100.0, 2.0
-    lo, hi = min(vals), max(vals)
-    rng = (hi - lo) or 1.0
-    n = len(vals)
-    pts = [(pad + (w - 2 * pad) * i / (n - 1),
-            pad + (h - 2 * pad) * (1 - (v - lo) / rng)) for i, v in enumerate(vals)]
-    line = " ".join(f"{x:.1f},{y:.1f}" for x, y in pts)
-    area = f"{pad:.1f},{h - pad:.1f} " + line + f" {w - pad:.1f},{h - pad:.1f}"
-    return (
-        f'<svg viewBox="0 0 {w:.0f} {h}" width="100%" height="{h}" preserveAspectRatio="none" '
-        f'style="display:block;margin-top:.6rem;overflow:visible">'
-        f'<polygon points="{area}" fill="{color}" opacity="0.10"/>'
-        f'<polyline points="{line}" fill="none" stroke="{color}" stroke-width="2" '
-        f'vector-effect="non-scaling-stroke" stroke-linejoin="round" stroke-linecap="round"/>'
-        f'</svg>'
-    )
-
-
-def forecast_series(dates, values, horizon=7):
-    """پیش‌بینیِ روندِ خطی + باند اطمینان ۹۵٪ (±۱٫۹۶σ باقیمانده). None اگر داده کم باشد."""
-    ys = np.asarray([float(v) for v in values], dtype=float)
-    if len(ys) < 7:
-        return None
-    xs = np.arange(len(ys), dtype=float)
-    slope, intercept = np.polyfit(xs, ys, 1)
-    resid = ys - (slope * xs + intercept)
-    sigma = float(np.std(resid)) or (abs(float(np.mean(ys))) * 0.05 + 1.0)
-    fx = np.arange(len(ys), len(ys) + horizon, dtype=float)
-    fy = np.clip(slope * fx + intercept, 0, None)
-    last = pd.Timestamp(dates.iloc[-1] if hasattr(dates, "iloc") else dates[-1])
-    fdates = [last + pd.Timedelta(days=i + 1) for i in range(horizon)]
-    return {
-        "dates": fdates,
-        "yhat": fy,
-        "lo": np.clip(fy - 1.96 * sigma, 0, None),
-        "hi": fy + 1.96 * sigma,
-    }
 
 
 # order status → (label, fg, bg) — full lifecycle per Order::STATUS_* constants
@@ -387,39 +348,27 @@ SUCCESS_SQL = "('delivered','partially_delivered','shipped')"
 
 
 def status_pill(s) -> str:
-    lbl, fg, bg = STATUS.get(s, (str(s), "#475569", "#f1f5f9"))
+    lbl, fg, bg = STATUS.get(s, (escape_html(_safe_text(s)), "#475569", "#f1f5f9"))
     return f'<span class="pill" style="color:{fg};background:{bg}">{lbl}</span>'
 
 
 def unit_of(vmax):
     """واحد خوانا برای محور عمودی مبالغ (تومان)."""
-    if vmax >= 1e9:
+    v = to_float(vmax, default=0.0)
+    if v >= 1e9:
         return 1e9, "میلیارد تومان"
-    if vmax >= 1e6:
+    if v >= 1e6:
         return 1e6, "میلیون تومان"
-    if vmax >= 1e3:
+    if v >= 1e3:
         return 1e3, "هزار تومان"
     return 1, "تومان"
 
 
-def nice_ticks(vmax, n=5):
-    """مرزهای گرد و خوانا برای محور (۰، ۵۰، ۱۰۰ ...)."""
-    if vmax is None or vmax <= 0:
-        return [0]
-    rough = vmax / n
-    mag = 10 ** math.floor(math.log10(rough))
-    step = next(m * mag for m in (1, 2, 2.5, 5, 10) if m * mag >= rough)
-    ticks, v = [], 0.0
-    while v <= vmax + step * 0.5:
-        ticks.append(round(v, 2))
-        v += step
-    return ticks
-
-
-def fa_axis(fig, vmax, axis="y"):
+def fa_axis(fig, vmax, axis="y", allow_neg=False):
     """محور عددی را با ارقام فارسیِ خوانا برچسب‌گذاری می‌کند (ضد بریدگی)."""
-    ticks = nice_ticks(float(vmax))
-    txt = [fa(t) for t in ticks]
+    ticks = nice_ticks(vmax, allow_neg=allow_neg)
+    step = abs(ticks[1] - ticks[0]) if len(ticks) >= 2 else 0.0
+    txt = [format_tick(t, step) for t in ticks]
     if axis == "y":
         fig.update_yaxes(tickmode="array", tickvals=ticks, ticktext=txt)
     else:
@@ -494,118 +443,6 @@ def funnel_html(stages) -> str:
 
 PAL = ["#4f46e5", "#10b981", "#f59e0b", "#ef4444", "#8b5cf6", "#06b6d4", "#ec4899", "#14b8a6"]
 PLOT_CFG = {"displayModeBar": False}
-WEEK = ["شنبه", "یک‌شنبه", "دوشنبه", "سه‌شنبه", "چهارشنبه", "پنج‌شنبه", "جمعه"]
-# MySQL DAYOFWEEK: 1=Sun..7=Sat  →  Persian order index
-DOW2IDX = {7: 0, 1: 1, 2: 2, 3: 3, 4: 4, 5: 5, 6: 6}
-
-# ── Jalali (Solar Hijri) date converter ─────────────────────────────────────
-J_MONTHS = ["فروردین","اردیبهشت","خرداد","تیر","مرداد","شهریور",
-             "مهر","آبان","آذر","دی","بهمن","اسفند"]
-
-
-def _gre_to_jal(gy: int, gm: int, gd: int):
-    """Gregorian → (jy, jm, jd). Pure-Python, no external lib.
-
-    نسخه‌ی قبلی شمارشِ روز را از سال ۱ میلادی می‌گرفت ولی مبدأ `jy = 979` را
-    نگه داشته بود — یعنی بلوکِ ۱۶۰۰ ساله هرگز کم نمی‌شد و **سالِ شمسی حدود ۱۶۰۰
-    واحد جلو می‌افتاد**: تمام برچسب‌های تاریخِ پنل «خرداد ۳۰۰۴» نشان می‌دادند
-    به‌جای «خرداد ۱۴۰۵» (روز هم یکی جلو بود). خطایی هم نمی‌داد چون خروجی همچنان
-    یک تاریخِ نحوی‌درست بود.
-    """
-    g_d_m = [0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334]
-    if gy > 1600:
-        jy = 979
-        gy -= 1600
-    else:
-        jy = 0
-        gy -= 621
-    gy2 = gy + 1 if gm > 2 else gy
-    days = (365 * gy) + ((gy2 + 3) // 4) - ((gy2 + 99) // 100) \
-        + ((gy2 + 399) // 400) - 80 + gd + g_d_m[gm - 1]
-    jy += 33 * (days // 12053)
-    days %= 12053
-    jy += 4 * (days // 1461)
-    days %= 1461
-    if days > 365:
-        jy += (days - 1) // 365
-        days = (days - 1) % 365
-    if days < 186:                       # شش ماه اول، ۳۱ روزه
-        return jy, 1 + days // 31, 1 + days % 31
-    return jy, 7 + (days - 186) // 30, 1 + (days - 186) % 30
-
-
-def j_label(d, fmt="short") -> str:
-    """فرمت فارسی تاریخ: 'short'→ ۱۵/۳  'month'→ خرداد ۱۴۰۴  'full'→ ۱۵ خرداد  'date'→ ۱۴۰۴/۰۳/۱۵"""
-    jy, jm, jd = _gre_to_jal(d.year, d.month, d.day)
-    if fmt == "date":
-        return f"{jy}/{jm:02d}/{jd:02d}".translate(_FA)
-    if fmt == "month":
-        return f"{J_MONTHS[jm - 1]} {fa(jy, sep=False)}"
-    if fmt == "full":
-        return f"{fa(jd, sep=False)} {J_MONTHS[jm - 1]}"
-    return f"{fa(jd, sep=False)}/{fa(jm, sep=False)}"
-
-
-def jalali_x_ticks(date_series, n=6):
-    """محور X میلادی + تیک‌های شمسی — بدون شکستن چارت Plotly."""
-    dates = list(date_series)
-    if len(dates) == 0:
-        return [], []
-    step = max(1, len(dates) // n)
-    vals = dates[::step]
-    if dates[-1] not in vals:
-        vals.append(dates[-1])
-    txts = [j_label(pd.Timestamp(v).date()) for v in vals]
-    return vals, txts
-
-
-def df_csv(df: pd.DataFrame) -> bytes:
-    """DataFrame → UTF-8-BOM CSV برای Excel."""
-    return df.to_csv(index=False).encode("utf-8-sig")
-
-
-def jalali_months(daily: pd.DataFrame) -> pd.DataFrame:
-    """جمع‌های روزانه‌ی (d, revenue, orders) → ماهِ شمسی با ستون‌های month/revenue/orders.
-    ژوئن از ۱۱ خرداد تا ۹ تیر است؛ ماهِ میلادی را با برچسبِ شمسی نشان دادن غلط بود."""
-    if daily.empty:
-        return pd.DataFrame(columns=["month", "revenue", "orders"])
-    jal = [_gre_to_jal(t.year, t.month, t.day) for t in pd.to_datetime(daily["d"])]
-    g = (daily.assign(jy=[j[0] for j in jal], jm=[j[1] for j in jal])
-              .groupby(["jy", "jm"], as_index=False)[["revenue", "orders"]].sum())
-    g["month"] = [f"{J_MONTHS[m - 1]} {fa(y, sep=False)}" for y, m in zip(g["jy"], g["jm"])]
-    return g[["month", "revenue", "orders"]]
-
-
-# ── Tehran time ─────────────────────────────────────────────────────────────
-# PHP همه‌ی timestampها را UTC می‌نویسد (`app.timezone = UTC`) ولی مدیر روزِ تهران را
-# می‌خواهد: سفارشِ ۰۰:۰۰ تا ۰۳:۳۰ تهران در UTC هنوز «دیروز» است. ایران از ۱۴۰۱ ساعتِ
-# تابستانی ندارد، پس offsetِ ثابت درست است و CONVERT_TZ با offsetِ عددی به جدول‌های
-# timezoneِ MySQL نیاز ندارد. «اکنون» هم باید UTC_TIMESTAMP() باشد، نه NOW() که
-# ساعتِ سرورِ دیتابیس است.
-TEHRAN_OFFSET = "+03:30"
-TEHRAN_TZ = timezone(timedelta(hours=3, minutes=30))
-TEHRAN_DELTA = pd.Timedelta(hours=3, minutes=30)
-
-
-def teh(col: str) -> str:
-    """ستونِ UTC → ساعت تهران، برای DATE()/DAYOFWEEK()/DATE_FORMAT()."""
-    return f"CONVERT_TZ({col},'+00:00','{TEHRAN_OFFSET}')"
-
-
-def tehran_today() -> date:
-    return datetime.now(TEHRAN_TZ).date()
-
-
-# جستجوها پس از `intelligence.searches.retention_days` (env SEARCHES_RETENTION_DAYS،
-# پیش‌فرض ۹۰) پاک می‌شوند و جدولِ تجمیعی ندارند؛ بازه‌ی بلندتر یعنی شمارشِ ناقصِ
-# بی‌صدا. پس آمارِ جستجو به همین پنجره بریده و در UI گفته می‌شود.
-SEARCH_RETENTION_DAYS = 90
-
-
-def search_window(start: date, end: date):
-    """(شروعِ مؤثر، پایان، بریده شد؟) — شروع هرگز قبل از قدیمی‌ترین روزِ کاملِ نگه‌داری‌شده نیست."""
-    floor = tehran_today() - timedelta(days=SEARCH_RETENTION_DAYS - 1)
-    return max(start, floor), end, start < floor
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -614,11 +451,30 @@ def search_window(start: date, end: date):
 @st.cache_resource
 def get_engine():
     cfg = st.secrets["db"]
-    url = (
-        f"mysql+pymysql://{cfg['user']}:{cfg['password']}"
-        f"@{cfg['host']}:{cfg['port']}/{cfg['name']}?charset=utf8mb4"
+    url = build_db_url(cfg)
+    connect_args: dict = {
+        "connect_timeout": 8,
+        "read_timeout": 20,
+        "write_timeout": 20,
+        "init_command": "SET SESSION TRANSACTION READ ONLY",
+    }
+    ssl_cfg = cfg.get("ssl")
+    ssl_ca = cfg.get("ssl_ca")
+    if ssl_cfg:
+        if hasattr(ssl_cfg, "items"):
+            connect_args["ssl"] = dict(ssl_cfg)
+        elif isinstance(ssl_cfg, str):
+            connect_args["ssl"] = {"ca": ssl_cfg}
+        elif ssl_cfg is True:
+            connect_args["ssl"] = {"check_hostname": True}
+    elif ssl_ca:
+        connect_args["ssl"] = {"ca": str(ssl_ca)}
+    return create_engine(
+        url,
+        pool_pre_ping=True,
+        pool_recycle=1800,
+        connect_args=connect_args,
     )
-    return create_engine(url, pool_pre_ping=True)
 
 
 def query(sql: str, params: dict | None = None) -> pd.DataFrame:
@@ -627,31 +483,30 @@ def query(sql: str, params: dict | None = None) -> pd.DataFrame:
 
 
 # ── Tolerant data loading ────────────────────────────────────────────────────
-# پاسخ هر لودر «داده واقعی» تا CACHE_TTL ثانیه کش می‌شود تا هر تعامل (سوییچ تب،
-# تغییر بازه) دیتابیس زنده را دوباره نزند. دکمهٔ ↻ بالا کش را پاک می‌کند.
+# پاسخ هر لودر «داده واقعی» تا CACHE_TTL ثانیه کش می‌شود و خطاهای غیرمرگبار
+# همراه داده به‌صورت (data, errors) برگردانده می‌شوند — هیچ لیست سراسری‌ای
+# بین نشست‌ها به اشتراک گذاشته نمی‌شود و کش شدن بنر تشخیصی را مخفی نمی‌کند.
 CACHE_TTL = 300
 
-# خطاهای غیرمرگبارِ بارگذاری در حالت واقعی اینجا جمع و در بنر پایین صفحه نشان داده
-# می‌شوند — به‌جای اینکه بی‌صدا به «داده‌ای نیست» تبدیل شوند. هر اجرای اسکریپت
-# این فهرست را صفر می‌کند (Streamlit کل فایل را از نو اجرا می‌کند).
-_ERRORS: list[tuple[str, str]] = []
 
-
-def _capture(where: str, exc: Exception) -> None:
-    """ثبت یک خطای بارگذاریِ قابل‌چشم‌پوشی برای نمایش در بنر تشخیصیِ پایین صفحه."""
-    _ERRORS.append((where, str(exc)))
+def _record_error(errors: list[tuple[str, str]], where: str, exc: Exception) -> None:
+    """لاگ کامل سمت سرور و ثبت خلاصه‌ی امن برای بنر تشخیصی مرورگر."""
+    logger.warning("Analytics query failed in %s", where, exc_info=exc)
+    errors.append((where, sanitize_error(exc)))
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
-def data_freshness():
+def data_freshness() -> tuple[pd.Timestamp | None, list[tuple[str, str]]]:
     """زمان آخرین سفارش در دیتابیس — نشان می‌دهد این اعداد تا چه لحظه‌ای به‌روزند."""
+    errors: list[tuple[str, str]] = []
     try:
         ts = query("SELECT MAX(created_at) AS m FROM orders").iloc[0, 0]
         # ستون UTC است؛ چیپ ساعتِ تهران را نشان می‌دهد.
-        return pd.Timestamp(ts) + TEHRAN_DELTA if ts is not None and pd.notna(ts) else None
+        val = pd.Timestamp(ts) + TEHRAN_DELTA if ts is not None and pd.notna(ts) else None
+        return val, errors
     except Exception as exc:
-        _capture("هدر · تازگی داده", exc)
-        return None
+        _record_error(errors, "هدر · تازگی داده", exc)
+        return None, errors
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -698,8 +553,11 @@ def demo_dashboard(start: date, end: date) -> dict:
     funnel = {"searches": 12480, "carts": 3420, "orders": 905}
 
     rfm = pd.DataFrame({
-        "segment": ["قهرمانان", "وفادار", "مستعد وفاداری", "در معرض ریزش", "خواب‌رفته", "ازدست‌رفته"],
-        "count":   [168, 251, 196, 173, 141, 318],
+        "segment": [
+            "قهرمانان", "وفادار", "مستعد وفاداری", "تازه‌وارد",
+            "در معرض ریزش", "خواب‌رفته", "ازدست‌رفته",
+        ],
+        "count": [168, 251, 134, 62, 173, 141, 318],
     })
 
     tp = _rng(3)
@@ -763,55 +621,80 @@ def demo_inventory() -> pd.DataFrame:
 # ═══════════════════════════════════════════════════════════════════════════════
 # REAL data
 # ═══════════════════════════════════════════════════════════════════════════════
-def _rev_orders(start: str, end: str):
+def _rev_orders(start: str, end: str) -> tuple[int, int]:
     df = query(f"""
         SELECT COALESCE(SUM(final_amount),0) AS rev, COUNT(*) AS cnt
         FROM orders WHERE status IN {SUCCESS_SQL} AND DATE({teh('created_at')}) BETWEEN :s AND :e
     """, {"s": start, "e": end})
-    return int(df.iloc[0]["rev"]), int(df.iloc[0]["cnt"])
+    return to_int(df.iloc[0]["rev"]), to_int(df.iloc[0]["cnt"])
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
-def real_dashboard(start: date, end: date) -> dict:
+def real_dashboard(start: date, end: date) -> tuple[dict, list[tuple[str, str]]]:
+    errors: list[tuple[str, str]] = []
     s, e = start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
-    rev, orders = _rev_orders(s, e)
+    try:
+        rev, orders = _rev_orders(s, e)
+    except Exception as exc:
+        _record_error(errors, "داشبورد · درآمد و سفارش‌ها", exc)
+        rev, orders = 0, 0
 
     span = (end - start).days + 1
     ps = (start - timedelta(days=span)).strftime("%Y-%m-%d")
     pe = (start - timedelta(days=1)).strftime("%Y-%m-%d")
-    prev_rev, prev_orders = _rev_orders(ps, pe)
+    try:
+        prev_rev, prev_orders = _rev_orders(ps, pe)
+    except Exception as exc:
+        _record_error(errors, "داشبورد · مقایسه دوره قبل", exc)
+        prev_rev, prev_orders = 0, 0
 
-    cust = query("""
-        SELECT COUNT(*) AS total, ROUND(AVG(monetary_total)) AS avg_clv,
-               ROUND(AVG(frequency_count),2) AS avg_orders,
-               SUM(segment='lost' OR recency_days>180) AS churned
-        FROM customer_stats
-    """)
-    if cust.empty or int(cust.iloc[0]["total"] or 0) == 0:
-        c_total = c_churn = c_active = 0
-        avg_clv = 0
-        avg_orders = churn_rate = 0.0
-    else:
-        cr = cust.iloc[0]
-        c_total = int(cr["total"]); c_churn = int(cr["churned"] or 0)
-        c_active = c_total - c_churn
-        avg_clv = int(cr["avg_clv"] or 0); avg_orders = float(cr["avg_orders"] or 0)
-        churn_rate = round(c_churn / c_total * 100, 1) if c_total else 0.0
+    c_total = c_churn = c_active = 0
+    avg_clv = 0
+    avg_orders = churn_rate = 0.0
+    try:
+        cust = query("""
+            SELECT COUNT(*) AS total, ROUND(AVG(monetary_total)) AS avg_clv,
+                   ROUND(AVG(frequency_count),2) AS avg_orders,
+                   SUM(segment='lost' OR recency_days>180) AS churned
+            FROM customer_stats
+        """)
+        if not cust.empty and to_int(cust.iloc[0]["total"]) > 0:
+            cr = cust.iloc[0]
+            c_total = to_int(cr["total"])
+            c_churn = to_int(cr["churned"])
+            c_active = c_total - c_churn
+            avg_clv = to_int(cr["avg_clv"])
+            avg_orders = to_float(cr["avg_orders"])
+            churn_rate = round(c_churn / c_total * 100, 1) if c_total else 0.0
+    except Exception as exc:
+        _record_error(errors, "داشبورد · آمار مشتریان", exc)
 
-    rev_series = query(f"""
-        SELECT DATE({teh('created_at')}) AS d, SUM(final_amount) AS total, COUNT(*) AS orders
-        FROM orders WHERE status IN {SUCCESS_SQL} AND DATE({teh('created_at')}) BETWEEN :s AND :e
-        GROUP BY d ORDER BY d
-    """, {"s": s, "e": e})
+    try:
+        rev_series = query(f"""
+            SELECT DATE({teh('created_at')}) AS d, SUM(final_amount) AS total, COUNT(*) AS orders
+            FROM orders WHERE status IN {SUCCESS_SQL} AND DATE({teh('created_at')}) BETWEEN :s AND :e
+            GROUP BY d ORDER BY d
+        """, {"s": s, "e": e})
+        if not rev_series.empty:
+            rev_series["total"] = to_float_series(rev_series["total"])
+            rev_series["orders"] = to_float_series(rev_series["orders"])
+    except Exception as exc:
+        _record_error(errors, "داشبورد · روند فروش", exc)
+        rev_series = pd.DataFrame(columns=["d", "total", "orders"])
 
-    wk = query(f"""
-        SELECT DAYOFWEEK({teh('created_at')}) AS dow, SUM(final_amount) AS total
-        FROM orders WHERE status IN {SUCCESS_SQL} AND DATE({teh('created_at')}) BETWEEN :s AND :e
-        GROUP BY dow
-    """, {"s": s, "e": e})
     wvals = [0.0] * 7
-    for _, row in wk.iterrows():
-        wvals[DOW2IDX[int(row["dow"])]] = float(row["total"] or 0)
+    try:
+        wk = query(f"""
+            SELECT DAYOFWEEK({teh('created_at')}) AS dow, SUM(final_amount) AS total
+            FROM orders WHERE status IN {SUCCESS_SQL} AND DATE({teh('created_at')}) BETWEEN :s AND :e
+            GROUP BY dow
+        """, {"s": s, "e": e})
+        for _, row in wk.iterrows():
+            dow = to_int(row["dow"], default=-1)
+            if dow in DOW2IDX:
+                wvals[DOW2IDX[dow]] = to_float(row["total"])
+    except Exception as exc:
+        _record_error(errors, "داشبورد · فروش روز هفته", exc)
     weekday = pd.DataFrame({"day": WEEK, "total": wvals})
 
     # هر سه مرحله روی پنجره‌ی نگه‌داریِ جستجو؛ وگرنه نرخِ تبدیل جستجوی بریده را با
@@ -824,47 +707,67 @@ def real_dashboard(start: date, end: date) -> dict:
         sr = query(f"SELECT COUNT(*) n FROM searches WHERE DATE({teh('created_at')}) BETWEEN :s AND :e", _fp).iloc[0, 0]
         ca = query(f"SELECT COUNT(DISTINCT COALESCE(user_id,session_id)) n FROM cart_events WHERE action_type='add' AND DATE({teh('created_at')}) BETWEEN :s AND :e", _fp).iloc[0, 0]
         oo = query(f"SELECT COUNT(DISTINCT placer_user_id) n FROM orders WHERE status <> 'cancelled' AND DATE({teh('created_at')}) BETWEEN :s AND :e", _fp).iloc[0, 0]
-        funnel = {"searches": int(sr), "carts": int(ca), "orders": int(oo)}
+        funnel = {"searches": to_int(sr), "carts": to_int(ca), "orders": to_int(oo)}
         search_since = fs if _clip else None
     except Exception as exc:
-        _capture("داشبورد · قیف فروش", exc)
+        _record_error(errors, "داشبورد · قیف فروش", exc)
         funnel = {"searches": 0, "carts": 0, "orders": 0}
 
     try:
         rfm = query("SELECT segment, COUNT(*) AS count FROM customer_stats GROUP BY segment ORDER BY count DESC")
         if not rfm.empty:
             rfm["segment"] = rfm["segment"].map(lambda x: SEGMENT_FA.get(x, str(x)))
+            rfm["count"] = to_float_series(rfm["count"])
     except Exception as exc:
-        _capture("داشبورد · سگمنت RFM", exc)
+        _record_error(errors, "داشبورد · سگمنت RFM", exc)
         rfm = pd.DataFrame(columns=["segment", "count"])
 
     # وزن (کیلوگرم) نه quantity: واحدِ quantity در هر سطر فرق دارد و جمعش بی‌معناست.
     # LEFT JOIN چون product_variant_id حالا nullable است؛ نامِ snapshotِ سطر فالبک است.
-    top = query(f"""
-        SELECT COALESCE(p.name, oi.product_name) AS محصول, COALESCE(SUM(oi.weight),0) AS وزن
-        FROM order_items oi
-        JOIN orders o               ON oi.order_id = o.id
-        LEFT JOIN product_variants pv ON oi.product_variant_id = pv.id
-        LEFT JOIN products p          ON pv.product_id = p.id
-        WHERE o.status IN {SUCCESS_SQL}
-        GROUP BY محصول ORDER BY وزن DESC LIMIT 6
-    """)
+    try:
+        top = query(f"""
+            SELECT COALESCE(p.name, oi.product_name) AS محصول, COALESCE(SUM(oi.weight),0) AS وزن
+            FROM order_items oi
+            JOIN orders o               ON oi.order_id = o.id
+            LEFT JOIN product_variants pv ON oi.product_variant_id = pv.id
+            LEFT JOIN products p          ON pv.product_id = p.id
+            WHERE o.status IN {SUCCESS_SQL}
+            GROUP BY محصول ORDER BY وزن DESC LIMIT 6
+        """)
+        if not top.empty:
+            top["وزن"] = to_float_series(top["وزن"])
+    except Exception as exc:
+        _record_error(errors, "داشبورد · محصولات پرفروش", exc)
+        top = pd.DataFrame(columns=["محصول", "وزن"])
 
-    order_status = query("SELECT status, COUNT(*) AS count FROM orders GROUP BY status ORDER BY count DESC")
+    try:
+        order_status = query("SELECT status, COUNT(*) AS count FROM orders GROUP BY status ORDER BY count DESC")
+        if not order_status.empty:
+            order_status["count"] = to_float_series(order_status["count"])
+    except Exception as exc:
+        _record_error(errors, "داشبورد · وضعیت سفارش‌ها", exc)
+        order_status = pd.DataFrame(columns=["status", "count"])
 
-    recent = query("""
-        SELECT COALESCE(o.order_number, CONCAT('#', o.id)) AS id,
-               o.final_amount AS amount, o.status, o.created_at,
-               COALESCE(u.mobile,'—') AS customer
-        FROM orders o LEFT JOIN users u ON o.placer_user_id=u.id
-        ORDER BY o.created_at DESC LIMIT 10
-    """)
-    # تاریخِ شمسیِ روزِ تهران (ستون UTC است)
-    recent["date"] = [j_label((pd.Timestamp(t) + TEHRAN_DELTA).date(), "date") if pd.notna(t) else "—"
-                      for t in recent["created_at"]]
-    recent = recent[["id", "amount", "status", "date", "customer"]]
+    try:
+        recent = query("""
+            SELECT COALESCE(o.order_number, CONCAT('#', o.id)) AS id,
+                   o.final_amount AS amount, o.status, o.created_at,
+                   COALESCE(u.mobile,'—') AS customer
+            FROM orders o LEFT JOIN users u ON o.placer_user_id=u.id
+            ORDER BY o.created_at DESC, o.id DESC LIMIT 10
+        """)
+        # تاریخِ شمسیِ روزِ تهران (ستون UTC است)
+        recent["date"] = [
+            j_label((pd.Timestamp(t) + TEHRAN_DELTA).date(), "date") if pd.notna(t) else "—"
+            for t in recent["created_at"]
+        ]
+        recent["amount"] = to_float_series(recent["amount"])
+        recent = recent[["id", "amount", "status", "date", "customer"]]
+    except Exception as exc:
+        _record_error(errors, "داشبورد · سفارش‌های اخیر", exc)
+        recent = pd.DataFrame(columns=["id", "amount", "status", "date", "customer"])
 
-    return {
+    data = {
         "kpis": {
             "revenue":    (rev, pct(rev, prev_rev)),
             "orders":     (orders, pct(orders, prev_orders)),
@@ -880,23 +783,37 @@ def real_dashboard(start: date, end: date) -> dict:
         "conversion": round(funnel["orders"] / funnel["searches"] * 100, 1) if funnel["searches"] else 0.0,
         "search_since": search_since,
     }
+    return data, errors
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
-def real_inventory() -> pd.DataFrame:
-    return query("""
-        SELECT p.name AS محصول, pv.name AS واریانت, pv.sku AS SKU,
-               ip.current_stock AS موجودی_فعلی, ip.sales_velocity_30d AS سرعت_فروش,
-               ROUND(ip.predicted_demand_next_7d) AS تقاضای_۷_روز,
-               ip.recommended_restock_amount AS پیشنهاد_شارژ,
-               ip.priority AS priority, ip.reason AS وضعیت
-        FROM inventory_predictions ip
-        JOIN product_variants pv ON ip.product_variant_id=pv.id
-        JOIN products p ON pv.product_id=p.id
-        WHERE ip.calculated_at=(SELECT MAX(calculated_at) FROM inventory_predictions)
-        ORDER BY FIELD(ip.priority,'critical','high','normal','low'),
-                 ip.predicted_demand_next_7d DESC
-    """)
+def real_inventory() -> tuple[pd.DataFrame, list[tuple[str, str]]]:
+    errors: list[tuple[str, str]] = []
+    cols = [
+        "محصول", "واریانت", "SKU", "موجودی_فعلی", "سرعت_فروش",
+        "تقاضای_۷_روز", "پیشنهاد_شارژ", "priority", "وضعیت",
+    ]
+    try:
+        df = query("""
+            SELECT p.name AS محصول, pv.name AS واریانت, pv.sku AS SKU,
+                   ip.current_stock AS موجودی_فعلی, ip.sales_velocity_30d AS سرعت_فروش,
+                   ROUND(ip.predicted_demand_next_7d) AS تقاضای_۷_روز,
+                   ip.recommended_restock_amount AS پیشنهاد_شارژ,
+                   ip.priority AS priority, ip.reason AS وضعیت
+            FROM inventory_predictions ip
+            JOIN product_variants pv ON ip.product_variant_id=pv.id
+            JOIN products p ON pv.product_id=p.id
+            WHERE ip.calculated_at=(SELECT MAX(calculated_at) FROM inventory_predictions)
+            ORDER BY FIELD(ip.priority,'critical','high','normal','low'),
+                     ip.predicted_demand_next_7d DESC
+        """)
+        if not df.empty:
+            for col in ("موجودی_فعلی", "سرعت_فروش", "تقاضای_۷_روز", "پیشنهاد_شارژ"):
+                df[col] = to_float_series(df[col])
+        return df, errors
+    except Exception as exc:
+        _record_error(errors, "موجودی انبار · پیش‌بینی", exc)
+        return pd.DataFrame(columns=cols), errors
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -913,13 +830,15 @@ def demo_behavior(start: date, end: date) -> dict:
     days = pd.date_range(start, end)
     trend = pd.DataFrame({"d": days, "count": r.normal(430, 70, len(days)).clip(min=60).round()})
     return {
-        "searches_total": 12480, "zero_rate": 14.2, "abandon_rate": 68.5, "view_purchase": 4.8,
+        "searches_total": int(trend["count"].sum()),
+        "zero_rate": 14.2, "abandon_rate": 68.5, "view_purchase": 4.8,
         "top": top, "zero": zero, "trend": trend,
     }
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
-def real_behavior(start: date, end: date) -> dict:
+def real_behavior(start: date, end: date) -> tuple[dict, list[tuple[str, str]]]:
+    errors: list[tuple[str, str]] = []
     s, e = start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
     p = {"s": s, "e": e}
     # آمارِ جستجو فقط روی پنجره‌ی نگه‌داری؛ سبد/سفارش/بازدید کلِ بازه را می‌گیرند.
@@ -928,9 +847,9 @@ def real_behavior(start: date, end: date) -> dict:
 
     def scalar(sql, params, default=0):
         try:
-            return int(query(sql, params).iloc[0, 0] or 0)
+            return to_int(query(sql, params).iloc[0, 0], default=default)
         except Exception as exc:
-            _capture("رفتار · شمارنده‌ها", exc)
+            _record_error(errors, "رفتار · شمارنده‌ها", exc)
             return default
 
     total = scalar(f"SELECT COUNT(*) FROM searches WHERE DATE({teh('created_at')}) BETWEEN :s AND :e", sp)
@@ -949,21 +868,27 @@ def real_behavior(start: date, end: date) -> dict:
 
     try:
         top = query(f"SELECT query AS q, COUNT(*) AS count FROM searches WHERE DATE({teh('created_at')}) BETWEEN :s AND :e GROUP BY query ORDER BY count DESC LIMIT 10", sp)
+        if not top.empty:
+            top["count"] = to_float_series(top["count"])
     except Exception as exc:
-        _capture("رفتار · پرتکرارترین جستجوها", exc)
+        _record_error(errors, "رفتار · پرتکرارترین جستجوها", exc)
         top = pd.DataFrame(columns=["q", "count"])
     try:
         zero = query(f"SELECT query AS q, COUNT(*) AS count FROM searches WHERE results_count=0 AND DATE({teh('created_at')}) BETWEEN :s AND :e GROUP BY query ORDER BY count DESC LIMIT 8", sp)
+        if not zero.empty:
+            zero["count"] = to_float_series(zero["count"])
     except Exception as exc:
-        _capture("رفتار · جستجوهای بدون‌نتیجه", exc)
+        _record_error(errors, "رفتار · جستجوهای بدون‌نتیجه", exc)
         zero = pd.DataFrame(columns=["q", "count"])
     try:
         trend = query(f"SELECT DATE({teh('created_at')}) AS d, COUNT(*) AS count FROM searches WHERE DATE({teh('created_at')}) BETWEEN :s AND :e GROUP BY d ORDER BY d", sp)
+        if not trend.empty:
+            trend["count"] = to_float_series(trend["count"])
     except Exception as exc:
-        _capture("رفتار · روند جستجو", exc)
+        _record_error(errors, "رفتار · روند جستجو", exc)
         trend = pd.DataFrame(columns=["d", "count"])
 
-    return {
+    data = {
         "searches_total": total,
         "zero_rate": round(zero_n / total * 100, 1) if total else 0.0,
         "abandon_rate": round((1 - buyers / carts) * 100, 1) if carts else 0.0,
@@ -971,6 +896,7 @@ def real_behavior(start: date, end: date) -> dict:
         "top": top, "zero": zero, "trend": trend,
         "search_since": fs if clipped else None,
     }
+    return data, errors
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -998,7 +924,8 @@ def demo_cohort():
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
-def real_cohort():
+def real_cohort() -> tuple[pd.DataFrame, list[int], list[tuple[str, str]]]:
+    errors: list[tuple[str, str]] = []
     try:
         df = query(f"""
             WITH firstp AS (
@@ -1018,15 +945,10 @@ def real_cohort():
             GROUP BY f.cohort, midx ORDER BY f.cohort, midx
         """)
     except Exception as exc:
-        _capture("نگه‌داشت · ماتریس کوهورت", exc)
-        return pd.DataFrame(), []
-    if df.empty:
-        return pd.DataFrame(), []
-    piv = df.pivot(index="cohort", columns="midx", values="users").sort_index()
-    sizes = piv[0].fillna(0).astype(int).tolist()
-    ret = piv.divide(piv[0], axis=0) * 100
-    ret.columns = [f"ماه {fa(int(c), sep=False)}" for c in ret.columns]
-    return ret.round(1), sizes
+        _record_error(errors, "نگه‌داشت · ماتریس کوهورت", exc)
+        return pd.DataFrame(), [], errors
+    ret, sizes = compute_cohort_matrix(df)
+    return ret, sizes, errors
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1071,32 +993,22 @@ def system_wallet_user_ids() -> dict:
 
 def demo_financial(start: date, end: date) -> dict:
     r = _rng(61)
-    # anchor to the FIRST day of the start month so a sub-month range (e.g. ۷ روز)
-    # still yields ≥1 month bucket — otherwise month[] is empty while revenue[] is not.
-    m_start = pd.Timestamp(start).to_period("M").to_timestamp()
-    months = pd.date_range(m_start, end, freq="MS")
-    if len(months) == 0:
-        months = pd.DatetimeIndex([m_start])
-    n = len(months)
+    days = pd.date_range(start, end)
+    n = len(days)
     trend = np.linspace(0.85, 1.35, n)
-    monthly_rev = (r.normal(18_000_000_000, 2e9, n) * trend).clip(min=2e9).round()
-    monthly_ord = (monthly_rev / r.normal(85_000_000, 5e6, n)).round().clip(min=1).astype(int)
-    rev_df = pd.DataFrame({
-        "month": [j_label(m.date(), "month") for m in months],
-        "revenue": monthly_rev,
-        "orders": monthly_ord,
-    })
+    daily_rev = (r.normal(600_000_000, 90_000_000, n) * trend).clip(min=80_000_000).round()
+    daily_ord = (daily_rev / r.normal(85_000_000, 5e6, n)).round().clip(min=1).astype(int)
+    rev_df = jalali_months(pd.DataFrame({"d": days, "revenue": daily_rev, "orders": daily_ord}))
     types = list(_TX_TYPES)
     tx_cnt = r.integers(120, 800, len(types))
     tx_vol = r.integers(5_000_000_000, 85_000_000_000, len(types))
     tx_df = pd.DataFrame({"type": types, "count": tx_cnt, "volume": tx_vol})
-    wallet_days = pd.date_range(start, end)
-    dep = r.normal(900_000_000, 220_000_000, len(wallet_days)).clip(min=0)
-    wd = r.normal(640_000_000, 180_000_000, len(wallet_days)).clip(min=0)
-    wallet_trend = pd.DataFrame({"d": wallet_days, "net": (dep - wd).round()})
+    dep = r.normal(900_000_000, 220_000_000, n).clip(min=0)
+    wd = r.normal(640_000_000, 180_000_000, n).clip(min=0)
+    wallet_trend = pd.DataFrame({"d": days, "net": (dep - wd).round()})
     return {
         "kpis": {
-            "total_rev":     int(monthly_rev.sum()),
+            "total_rev":     int(rev_df["revenue"].sum()),
             "total_dep":     int(dep.sum()),
             "total_with":    int(wd.sum()),
             "wallet_bal":    24_800_000_000,
@@ -1109,7 +1021,8 @@ def demo_financial(start: date, end: date) -> dict:
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
-def real_financial(start: date, end: date) -> dict:
+def real_financial(start: date, end: date) -> tuple[dict, list[tuple[str, str]]]:
+    errors: list[tuple[str, str]] = []
     s, e = start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
     try:
         # جمعِ روزانه (روزِ تهران) و گروه‌بندیِ شمسی در pandas. ستون‌ها باید دقیقاً
@@ -1124,7 +1037,7 @@ def real_financial(start: date, end: date) -> dict:
             GROUP BY d ORDER BY d
         """, {"s": s, "e": e}))
     except Exception as exc:
-        _capture("مالی · درآمد ماهانه", exc)
+        _record_error(errors, "مالی · درآمد ماهانه", exc)
         monthly = pd.DataFrame(columns=["month", "revenue", "orders"])
 
     try:
@@ -1134,14 +1047,14 @@ def real_financial(start: date, end: date) -> dict:
             WHERE {_TX_MIX_WHERE}
             GROUP BY type ORDER BY volume DESC
         """)
+        if not tx.empty:
+            tx["count"] = to_float_series(tx["count"])
+            tx["volume"] = to_float_series(tx["volume"])
     except Exception as exc:
-        _capture("مالی · ترکیب تراکنش‌ها", exc)
+        _record_error(errors, "مالی · ترکیب تراکنش‌ها", exc)
         tx = pd.DataFrame(columns=["type", "count", "volume"])
 
-    # جریان نقدیِ **خالصِ روزانه**، نه «موجودی». نسخه‌ی قبلی cumsum را روی همان
-    # بازه می‌گرفت و اسمش را balance می‌گذاشت — عددی که با انتخاب بازه‌ی دیگر
-    # کاملاً عوض می‌شد و هیچ‌وقت موجودی واقعی نبود. ضمناً `fee_hold` و
-    # `hold_release` انتقالِ داخلیِ کیف‌پول‌اند و اینجا حذف می‌شوند.
+    # جریان نقدیِ **خالصِ روزانه**، نه «موجودی».
     _cash = "'" + "','".join(_CASH_TYPES) + "'"
     try:
         wt = query(f"""
@@ -1152,45 +1065,41 @@ def real_financial(start: date, end: date) -> dict:
             WHERE type IN ({_cash}) AND {_CASH_WHERE} AND DATE({teh('created_at')}) BETWEEN :s AND :e
             GROUP BY d ORDER BY d
         """, {"s": s, "e": e})
-        wt["net"] = wt["dep"] - wt["wd"]
-        wallet_trend = wt[["d", "net"]]
+        if not wt.empty:
+            wt["net"] = to_float_series(wt["dep"]) - to_float_series(wt["wd"])
+            wallet_trend = wt[["d", "net"]]
+        else:
+            wallet_trend = pd.DataFrame(columns=["d", "net"])
     except Exception as exc:
-        _capture("مالی · جریان نقدی کیف‌پول", exc)
+        _record_error(errors, "مالی · جریان نقدی کیف‌پول", exc)
         wallet_trend = pd.DataFrame(columns=["d", "net"])
 
     def cash_sum(kind):
-        """جمع واریز/برداشت **در همان بازه‌ی فیلتر** — قبلاً کل تاریخ را جمع می‌زد
-        و با تغییر بازه تکان نمی‌خورد."""
+        """جمع واریز/برداشت در همان بازه‌ی فیلتر."""
         try:
-            return int(query(
+            return to_int(query(
                 "SELECT COALESCE(SUM(ABS(amount)),0) v FROM wallet_transactions "
                 f"WHERE type = :t AND {_CASH_WHERE} AND DATE({teh('created_at')}) BETWEEN :s AND :e",
                 {"t": kind, "s": s, "e": e},
             ).iloc[0, 0])
         except Exception as exc:
-            # نامِ متغیرِ except نباید `e` باشد: پایتون آن را local این تابع
-            # می‌کند و `e`ی بیرونی (تاریخ پایان) داخل همین try ناموجود می‌شود.
-            _capture(f"مالی · جمع تراکنش ({kind})", exc)
+            _record_error(errors, f"مالی · جمع تراکنش ({kind})", exc)
             return 0
 
-    # موجودیِ واقعی از خودِ `wallets` می‌آید؛ `balance_hold` وجهِ امانیِ در گردشِ
-    # تسویه است (کارمزد الیت‌یار، مالیات مودیان، بدهی تأمین‌کننده).
     try:
-        # موجودیِ آزاد بدونِ کیف‌پول‌های سیستمی (WSSG/WVAT) — آن پولِ واسطِ پلتفرم است، نه
-        # موجودیِ کاربران. وجهِ امانی عمداً کامل می‌ماند (مالیاتِ امانی هم جزوِ آن است).
         _w = query(
             "SELECT COALESCE(SUM(CASE WHEN user_id NOT IN (:sys, :vat) THEN balance ELSE 0 END),0) b, "
             "COALESCE(SUM(balance_hold),0) h FROM wallets",
             system_wallet_user_ids(),
         )
-        wallet_bal, wallet_hold = int(_w.iloc[0]["b"]), int(_w.iloc[0]["h"])
+        wallet_bal, wallet_hold = to_int(_w.iloc[0]["b"]), to_int(_w.iloc[0]["h"])
     except Exception as exc:
-        _capture("مالی · موجودی کیف‌پول‌ها", exc)
+        _record_error(errors, "مالی · موجودی کیف‌پول‌ها", exc)
         wallet_bal = wallet_hold = 0
 
-    return {
+    data = {
         "kpis": {
-            "total_rev":   int(monthly["revenue"].sum()) if not monthly.empty else 0,
+            "total_rev":   to_int(to_float_series(monthly["revenue"]).sum()) if not monthly.empty else 0,
             "total_dep":   cash_sum("deposit"),
             "total_with":  cash_sum("withdraw"),
             "wallet_bal":  wallet_bal,
@@ -1200,6 +1109,7 @@ def real_financial(start: date, end: date) -> dict:
         "tx_types": tx,
         "wallet_trend": wallet_trend,
     }
+    return data, errors
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1268,7 +1178,8 @@ def demo_winback() -> dict:
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
-def real_winback() -> dict:
+def real_winback() -> tuple[dict, list[tuple[str, str]]]:
+    errors: list[tuple[str, str]] = []
     try:
         df = query("""
             SELECT COALESCE(u.mobile,'—') AS mobile,
@@ -1280,10 +1191,13 @@ def real_winback() -> dict:
             ORDER BY cs.recency_days ASC
             LIMIT 200
         """)
+        if not df.empty:
+            df["recency_days"] = to_float_series(df["recency_days"])
+            df["frequency"] = to_float_series(df["frequency"])
+            df["monetary_total"] = to_float_series(df["monetary_total"])
     except Exception as exc:
-        _capture("بازگشت مشتری · فهرست", exc)
+        _record_error(errors, "بازگشت مشتری · فهرست", exc)
         df = pd.DataFrame(columns=["mobile", "segment", "recency_days", "frequency", "monetary_total"])
-    # KPIها از aggregateِ بدون LIMIT؛ فهرستِ بالا عمداً ۲۰۰تایی است و جمعش کف است، نه کل.
     counts = {s: 0 for s in WINBACK_SEGS}
     total = 0
     try:
@@ -1294,11 +1208,11 @@ def real_winback() -> dict:
             GROUP BY segment
         """)
         for _, row in agg.iterrows():
-            counts[row["segment"]] = int(row["n"])
-            total += int(row["value"])
+            counts[row["segment"]] = to_int(row["n"])
+            total += to_int(row["value"])
     except Exception as exc:
-        _capture("بازگشت مشتری · شمارنده‌ها", exc)
-    return {"customers": df, "counts": counts, "total_value": total}
+        _record_error(errors, "بازگشت مشتری · شمارنده‌ها", exc)
+    return {"customers": df, "counts": counts, "total_value": total}, errors
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1343,7 +1257,8 @@ def demo_abandonment() -> dict:
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
-def real_abandonment(start: date, end: date) -> dict:
+def real_abandonment(start: date, end: date) -> tuple[dict, list[tuple[str, str]]]:
+    errors: list[tuple[str, str]] = []
     s, e = start.strftime("%Y-%m-%d"), end.strftime("%Y-%m-%d")
     p = {"s": s, "e": e}
     empty = pd.DataFrame(columns=["mobile", "hours_since", "items", "cart_value"])
@@ -1359,27 +1274,26 @@ def real_abandonment(start: date, end: date) -> dict:
             ORDER BY ac.total_amount DESC
             LIMIT 200
         """, p)
+        if not df.empty:
+            df["hours_since"] = to_float_series(df["hours_since"])
+            df["items"] = to_float_series(df["items"])
+            df["cart_value"] = to_float_series(df["cart_value"])
     except Exception as exc:
-        _capture("رهاسازی سبد · فهرست", exc)
+        _record_error(errors, "رهاسازی سبد · فهرست", exc)
         df = empty
 
-    # مخرجِ نرخ رهاسازی = سبدهایی که به نتیجه رسیدند + سبدهایی که منقضی شدند،
-    # هر دو در همان بازه. شمردنِ ردیف‌های زنده‌ی `carts` مخرجِ غلطی بود چون
-    # سبدِ موفق پس از ثبت سفارش پاک می‌شود و اصلاً در آن جدول نمی‌ماند.
     def scalar(sql):
         try:
-            return int(query(sql, p).iloc[0, 0] or 0)
+            return to_int(query(sql, p).iloc[0, 0])
         except Exception as exc:
-            _capture("رهاسازی سبد · شمارنده", exc)
+            _record_error(errors, "رهاسازی سبد · شمارنده", exc)
             return 0
 
-    # KPIها از aggregateِ بدون LIMIT؛ فهرستِ بالا فقط ۲۰۰ سبدِ پرارزش‌تر است.
     abandoned = scalar(f"SELECT COUNT(*) FROM abandoned_carts WHERE DATE({teh('expired_at')}) BETWEEN :s AND :e")
     lost = scalar(f"SELECT COALESCE(SUM(total_amount),0) FROM abandoned_carts WHERE DATE({teh('expired_at')}) BETWEEN :s AND :e")
-    # سفارشِ لغوشده «به نتیجه رسیده» نیست.
     placed = scalar(f"SELECT COUNT(*) FROM orders WHERE status <> 'cancelled' AND DATE({teh('created_at')}) BETWEEN :s AND :e")
     total = abandoned + placed
-    return {
+    data = {
         "carts": df,
         "total_carts": total,
         "placed": placed,
@@ -1389,6 +1303,7 @@ def real_abandonment(start: date, end: date) -> dict:
         "recoverable": int(lost * RECOVERY_RATE),
         "avg_value": int(lost / abandoned) if abandoned else 0,
     }
+    return data, errors
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1427,7 +1342,8 @@ def demo_delivery(start: date, end: date) -> dict:
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
-def real_delivery(start: date, end: date) -> dict:
+def real_delivery(start: date, end: date) -> tuple[dict, list[tuple[str, str]]]:
+    errors: list[tuple[str, str]] = []
     p = {"s": start.strftime("%Y-%m-%d"), "e": end.strftime("%Y-%m-%d")}
 
     def scalar(sql, default=0):
@@ -1435,39 +1351,38 @@ def real_delivery(start: date, end: date) -> dict:
             v = query(sql, p).iloc[0, 0]
             return default if v is None else v
         except Exception as exc:
-            _capture("تحویل · شمارنده‌ها", exc)
+            _record_error(errors, "تحویل · شمارنده‌ها", exc)
             return default
 
-    # پنجره روی `registered_at` بسته می‌شود، نه `created_at`: محموله همزمان با
-    # سفارش ساخته می‌شود ولی تا ثبت بارنامه اصلاً وارد چرخه‌ی حمل نشده.
     win = f"registered_at IS NOT NULL AND DATE({teh('registered_at')}) BETWEEN :s AND :e"
-    registered = int(scalar(f"SELECT COUNT(*) FROM shipments WHERE {win}"))
-    arrived = int(scalar(f"SELECT COUNT(*) FROM shipments WHERE {win} AND arrived_at IS NOT NULL"))
-    delivered = int(scalar(f"SELECT COUNT(*) FROM shipments WHERE {win} AND delivered_at IS NOT NULL"))
-    returned = int(scalar(f"SELECT COUNT(*) FROM shipments WHERE {win} AND returned_at IS NOT NULL"))
-    on_time = int(scalar(
+    registered = to_int(scalar(f"SELECT COUNT(*) FROM shipments WHERE {win}"))
+    arrived = to_int(scalar(f"SELECT COUNT(*) FROM shipments WHERE {win} AND arrived_at IS NOT NULL"))
+    delivered = to_int(scalar(f"SELECT COUNT(*) FROM shipments WHERE {win} AND delivered_at IS NOT NULL"))
+    returned = to_int(scalar(f"SELECT COUNT(*) FROM shipments WHERE {win} AND returned_at IS NOT NULL"))
+    on_time = to_int(scalar(
         f"SELECT COUNT(*) FROM shipments WHERE {win} AND delivered_at IS NOT NULL "
         "AND (delivery_deadline IS NULL OR delivered_at <= delivery_deadline)"))
     late = max(delivered - on_time, 0)
-    # مهلت گذشته، هنوز نه تأیید تحویل و نه عودت — یعنی محموله در برزخ مانده.
-    expired = int(scalar(
+    expired = to_int(scalar(
         f"SELECT COUNT(*) FROM shipments WHERE {win} AND arrived_at IS NOT NULL "
         "AND delivered_at IS NULL AND returned_at IS NULL "
         "AND delivery_deadline IS NOT NULL AND delivery_deadline < UTC_TIMESTAMP()"))
 
-    avg_to_arrive = float(scalar(
+    avg_to_arrive = to_float(scalar(
         f"SELECT AVG(TIMESTAMPDIFF(HOUR, registered_at, arrived_at)) FROM shipments "
-        f"WHERE {win} AND arrived_at IS NOT NULL", 0.0) or 0.0)
-    avg_to_confirm = float(scalar(
+        f"WHERE {win} AND arrived_at IS NOT NULL", 0.0))
+    avg_to_confirm = to_float(scalar(
         f"SELECT AVG(TIMESTAMPDIFF(HOUR, arrived_at, delivered_at)) FROM shipments "
-        f"WHERE {win} AND delivered_at IS NOT NULL AND arrived_at IS NOT NULL", 0.0) or 0.0)
+        f"WHERE {win} AND delivered_at IS NOT NULL AND arrived_at IS NOT NULL", 0.0))
 
     try:
         sources = query(
             f"SELECT arrival_source, COUNT(*) AS count FROM shipments "
             f"WHERE {win} AND arrival_source IS NOT NULL GROUP BY arrival_source", p)
+        if not sources.empty:
+            sources["count"] = to_float_series(sources["count"])
     except Exception as exc:
-        _capture("تحویل · منبع اعلام رسیدن", exc)
+        _record_error(errors, "تحویل · منبع اعلام رسیدن", exc)
         sources = pd.DataFrame(columns=["arrival_source", "count"])
 
     try:
@@ -1475,11 +1390,13 @@ def real_delivery(start: date, end: date) -> dict:
             f"SELECT DATE({teh('delivered_at')}) AS d, COUNT(*) AS delivered FROM shipments "
             f"WHERE delivered_at IS NOT NULL AND DATE({teh('delivered_at')}) BETWEEN :s AND :e "
             "GROUP BY d ORDER BY d", p)
+        if not trend.empty:
+            trend["delivered"] = to_float_series(trend["delivered"])
     except Exception as exc:
-        _capture("تحویل · روند تحویل", exc)
+        _record_error(errors, "تحویل · روند تحویل", exc)
         trend = pd.DataFrame(columns=["d", "delivered"])
 
-    # محموله‌های منتظر تأیید — منفی یعنی مهلت گذشته است.
+    # محموله‌های منتظر تأیید — منفی یعنی مهلت گذشته است؛ NULL یعنی بدون مهلت.
     try:
         pending = query("""
             SELECT COALESCE(o.order_number, CONCAT('#', o.id)) AS `order`,
@@ -1489,19 +1406,22 @@ def real_delivery(start: date, end: date) -> dict:
             JOIN orders o ON s.order_id = o.id
             WHERE s.arrived_at IS NOT NULL AND s.delivered_at IS NULL
               AND s.returned_at IS NULL
-            ORDER BY s.delivery_deadline ASC
+            ORDER BY s.delivery_deadline IS NULL, s.delivery_deadline ASC
             LIMIT 100
         """)
+        if not pending.empty:
+            pending["weight"] = to_float_series(pending["weight"])
     except Exception as exc:
-        _capture("تحویل · منتظر تأیید", exc)
+        _record_error(errors, "تحویل · منتظر تأیید", exc)
         pending = pd.DataFrame(columns=["order", "hours_left", "weight"])
 
-    return {
+    data = {
         "funnel": {"registered": registered, "arrived": arrived, "delivered": delivered},
         "on_time": on_time, "late": late, "expired": expired, "returned": returned,
         "avg_to_arrive": round(avg_to_arrive, 1), "avg_to_confirm": round(avg_to_confirm, 1),
         "sources": sources, "trend": trend, "pending": pending,
     }
+    return data, errors
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1563,7 +1483,8 @@ def demo_debt(start: date, end: date) -> dict:
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
-def real_debt(start: date, end: date) -> dict:
+def real_debt(start: date, end: date) -> tuple[dict, list[tuple[str, str]]]:
+    errors: list[tuple[str, str]] = []
     p = {"s": start.strftime("%Y-%m-%d"), "e": end.strftime("%Y-%m-%d")}
 
     def scalar(sql, params=None, default=0):
@@ -1571,15 +1492,14 @@ def real_debt(start: date, end: date) -> dict:
             v = query(sql, params).iloc[0, 0]
             return default if v is None else v
         except Exception as exc:
-            _capture("بدهی · شمارنده‌ها", exc)
+            _record_error(errors, "بدهی · شمارنده‌ها", exc)
             return default
 
-    total_debt = int(scalar("SELECT COALESCE(SUM(debt_balance),0) FROM users WHERE debt_balance > 0"))
-    debtors_count = int(scalar("SELECT COUNT(*) FROM users WHERE debt_balance > 0"))
-    # `credit_limit = 0` یعنی «اعتبارِ صفر»، نه «بی‌سقف»: `DebtEngine::fitsWithinCreditLimit`
-    # هر بدهیِ بالای سقف را متوقف می‌کند، پس هر بدهکارِ بدون اعتبار از سقف گذشته است.
-    over_limit = int(scalar(
-        "SELECT COUNT(*) FROM users WHERE debt_balance > credit_limit"))
+    total_debt = to_int(scalar("SELECT COALESCE(SUM(debt_balance),0) FROM users WHERE debt_balance > 0"))
+    debtors_count = to_int(scalar("SELECT COUNT(*) FROM users WHERE debt_balance > 0"))
+    # `credit_limit = 0` یا `NULL` یعنی بدون سقف اعتبار.
+    over_limit = to_int(scalar(
+        "SELECT COUNT(*) FROM users WHERE debt_balance > COALESCE(credit_limit, 0)"))
 
     try:
         entries = query(f"""
@@ -1588,23 +1508,26 @@ def real_debt(start: date, end: date) -> dict:
             WHERE DATE({teh('created_at')}) BETWEEN :s AND :e
             GROUP BY type ORDER BY amount DESC
         """, p)
+        if not entries.empty:
+            entries["count"] = to_float_series(entries["count"])
+            entries["amount"] = to_float_series(entries["amount"])
     except Exception as exc:
-        _capture("بدهی · دفتر بدهی", exc)
+        _record_error(errors, "بدهی · دفتر بدهی", exc)
         entries = pd.DataFrame(columns=["type", "count", "amount"])
 
     try:
         debtors = query("""
-            SELECT COALESCE(u.mobile,'—') AS mobile, u.debt_balance, u.credit_limit
+            SELECT COALESCE(u.mobile,'—') AS mobile, u.debt_balance, COALESCE(u.credit_limit, 0) AS credit_limit
             FROM users u WHERE u.debt_balance > 0
             ORDER BY u.debt_balance DESC LIMIT 100
         """)
+        if not debtors.empty:
+            debtors["debt_balance"] = to_float_series(debtors["debt_balance"])
+            debtors["credit_limit"] = to_float_series(debtors["credit_limit"])
     except Exception as exc:
-        _capture("بدهی · بدهکاران", exc)
+        _record_error(errors, "بدهی · بدهکاران", exc)
         debtors = pd.DataFrame(columns=["mobile", "debt_balance", "credit_limit"])
 
-    # جداسازی با علامت، نه با نوع: `repayment` منفی است ولی `adjustment` هم می‌تواند منفی
-    # باشد (`DebtEngine::settleAgainstGoods` بدهی را با `-$applied` کم می‌کند) و با ABS
-    # به‌اشتباه «بدهی جدید» شمرده می‌شد.
     try:
         trend = query(f"""
             SELECT DATE({teh('created_at')}) AS d,
@@ -1613,12 +1536,13 @@ def real_debt(start: date, end: date) -> dict:
             FROM debt_entries WHERE DATE({teh('created_at')}) BETWEEN :s AND :e
             GROUP BY d ORDER BY d
         """, p)
+        if not trend.empty:
+            trend["incurred"] = to_float_series(trend["incurred"])
+            trend["repaid"] = to_float_series(trend["repaid"])
     except Exception as exc:
-        _capture("بدهی · روند بدهی", exc)
+        _record_error(errors, "بدهی · روند بدهی", exc)
         trend = pd.DataFrame(columns=["d", "incurred", "repaid"])
 
-    # وضعیتِ خسارت مشتق‌شده است (ReturnDamage::state)؛ ترتیب CASE باید همان
-    # ترتیبِ مدل باشد وگرنه ردیفِ ردشده به‌اشتباه «تسویه‌شده» شمرده می‌شود.
     try:
         damages = query("""
             SELECT CASE
@@ -1632,24 +1556,28 @@ def real_debt(start: date, end: date) -> dict:
             FROM return_damages
             GROUP BY state
         """)
+        if not damages.empty:
+            damages["count"] = to_float_series(damages["count"])
+            damages["amount"] = to_float_series(damages["amount"])
     except Exception as exc:
-        _capture("بدهی · خسارت عودت", exc)
+        _record_error(errors, "بدهی · خسارت عودت", exc)
         damages = pd.DataFrame(columns=["state", "count", "amount"])
 
     holds = {
-        "supplier_debt": int(scalar(
+        "supplier_debt": to_int(scalar(
             "SELECT COALESCE(SUM(supplier_debt_amount),0) FROM orders WHERE supplier_debt_pending = 1")),
-        "supplier_vat": int(scalar(
+        "supplier_vat": to_int(scalar(
             "SELECT COALESCE(SUM(supplier_vat_pending_amount),0) FROM orders")),
-        "buyer_refund": int(scalar(
+        "buyer_refund": to_int(scalar(
             "SELECT COALESCE(SUM(buyer_refund_pending_amount),0) FROM orders")),
     }
 
-    return {
+    data = {
         "total_debt": total_debt, "debtors_count": debtors_count, "over_limit": over_limit,
         "entries": entries, "debtors": debtors, "trend": trend,
         "damages": damages, "holds": holds,
     }
+    return data, errors
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1742,7 +1670,8 @@ def demo_supplier(start: date, end: date) -> dict:
 
 
 @st.cache_data(ttl=CACHE_TTL, show_spinner=False)
-def real_supplier(start: date, end: date) -> dict:
+def real_supplier(start: date, end: date) -> tuple[dict, list[tuple[str, str]]]:
+    errors: list[tuple[str, str]] = []
     p = {"s": start.strftime("%Y-%m-%d"), "e": end.strftime("%Y-%m-%d")}
 
     def scalar(where, sql, params=None, default=0):
@@ -1750,52 +1679,42 @@ def real_supplier(start: date, end: date) -> dict:
             v = query(sql, params).iloc[0, 0]
             return default if v is None else v
         except Exception as exc:
-            _capture(where, exc)
+            _record_error(errors, where, exc)
             return default
 
-    # ── وضعیت پروفایل‌ها ──
     funnel = {"approved": 0, "pending": 0, "rejected": 0}
     try:
         _f = query("SELECT status, COUNT(*) c FROM supplier_profiles GROUP BY status")
         for _, row in _f.iterrows():
             if row["status"] in funnel:
-                funnel[row["status"]] = int(row["c"])
+                funnel[row["status"]] = to_int(row["c"])
     except Exception as exc:
-        _capture("تأمین‌کننده · وضعیت پروفایل‌ها", exc)
+        _record_error(errors, "تأمین‌کننده · وضعیت پروفایل‌ها", exc)
 
-    # ── تسویه‌ی پرداخت‌شده ──
-    # بازه روی `weighing_completed_at` بریده می‌شود، نه `created_at`: پول در لحظه‌ی
-    # تسویه‌ی باسکول جابه‌جا می‌شود، نه وقتی سفارش ثبت شد. همان مبنایی که
-    # `SupplierEarningsReport` در بک‌اند استفاده می‌کند، وگرنه دو گزارش دو عدد
-    # می‌دهند و هیچ‌کدام غلط به‌نظر نمی‌رسد.
-    payout = int(scalar(
+    payout = to_int(scalar(
         "تأمین‌کننده · مبلغ تسویه",
         "SELECT COALESCE(SUM(payment_to_supplier),0) FROM orders "
         "WHERE weighing_completed_at IS NOT NULL "
         f"  AND DATE({teh('weighing_completed_at')}) BETWEEN :s AND :e", p))
 
-    debt = int(scalar(
+    debt = to_int(scalar(
         "تأمین‌کننده · بدهی باز",
         "SELECT COALESCE(SUM(supplier_debt_amount),0) FROM orders WHERE supplier_debt_pending = 1"))
 
-    # مالیاتِ معلق ستونِ جداست چون مقصدش فرق می‌کند: بدهی به سازه برمی‌گردد ولی
-    # مالیات باید در کیف پولِ خودِ تأمین‌کننده قفل شود. جمع‌زدنشان عدد را درست
-    # نگه می‌دارد و معنا را خراب.
-    vat_pending = int(scalar(
+    vat_pending = to_int(scalar(
         "تأمین‌کننده · مالیات معلق",
         "SELECT COALESCE(SUM(supplier_vat_pending_amount),0) FROM orders "
         "WHERE supplier_vat_pending_amount > 0"))
 
-    awaiting_doc_o = int(scalar(
+    awaiting_doc_o = to_int(scalar(
         "تأمین‌کننده · منتظر سند O",
         "SELECT COUNT(*) FROM orders "
         "WHERE weighing_completed_at IS NOT NULL AND supplier_moadian_ref IS NULL"))
 
-    open_requests = int(scalar(
+    open_requests = to_int(scalar(
         "تأمین‌کننده · درخواست‌های باز",
         "SELECT COUNT(*) FROM supplier_requests WHERE status = 'pending'"))
 
-    # ── روند پرداختی ──
     try:
         trend = query(f"""
             SELECT DATE({teh('weighing_completed_at')}) AS d,
@@ -1805,11 +1724,12 @@ def real_supplier(start: date, end: date) -> dict:
               AND DATE({teh('weighing_completed_at')}) BETWEEN :s AND :e
             GROUP BY d ORDER BY d
         """, p)
+        if not trend.empty:
+            trend["payout"] = to_float_series(trend["payout"])
     except Exception as exc:
-        _capture("تأمین‌کننده · روند پرداختی", exc)
+        _record_error(errors, "تأمین‌کننده · روند پرداختی", exc)
         trend = pd.DataFrame(columns=["d", "payout"])
 
-    # ── تأمین‌کننده‌های برتر ──
     try:
         top = query(f"""
             SELECT {_SUPPLIER_NAME} AS supplier,
@@ -1827,11 +1747,14 @@ def real_supplier(start: date, end: date) -> dict:
             ORDER BY net_payout DESC
             LIMIT 12
         """, p)
+        if not top.empty:
+            top["orders"] = to_float_series(top["orders"])
+            top["net_payout"] = to_float_series(top["net_payout"])
+            top["weight"] = to_float_series(top["weight"])
     except Exception as exc:
-        _capture("تأمین‌کننده · برترین‌ها", exc)
+        _record_error(errors, "تأمین‌کننده · برترین‌ها", exc)
         top = pd.DataFrame(columns=["supplier", "orders", "net_payout", "weight"])
 
-    # ── صف درخواست‌ها ──
     try:
         reqs = query(f"""
             SELECT r.type,
@@ -1846,13 +1769,12 @@ def real_supplier(start: date, end: date) -> dict:
             ORDER BY r.created_at
             LIMIT 60
         """)
+        if not reqs.empty:
+            reqs["age_hours"] = to_float_series(reqs["age_hours"])
     except Exception as exc:
-        _capture("تأمین‌کننده · صف درخواست‌ها", exc)
+        _record_error(errors, "تأمین‌کننده · صف درخواست‌ها", exc)
         reqs = pd.DataFrame(columns=["type", "supplier", "age_hours", "reason"])
 
-    # ── سفارش‌هایی که سند O نگرفته‌اند ──
-    # اینها پولِ قفل‌شده‌اند: تا سندِ مؤدیان نیاید مالیات در `balance_hold`
-    # می‌ماند و تأمین‌کننده نمی‌تواند برداشتش کند. هرچه قدیمی‌تر، بدتر.
     try:
         aging = query(f"""
             SELECT {_SUPPLIER_NAME} AS supplier,
@@ -1869,11 +1791,14 @@ def real_supplier(start: date, end: date) -> dict:
             ORDER BY days_open DESC
             LIMIT 40
         """)
+        if not aging.empty:
+            aging["days_open"] = to_float_series(aging["days_open"])
+            aging["vat_held"] = to_float_series(aging["vat_held"])
     except Exception as exc:
-        _capture("تأمین‌کننده · سفارش‌های بدون سند O", exc)
+        _record_error(errors, "تأمین‌کننده · سفارش‌های بدون سند O", exc)
         aging = pd.DataFrame(columns=["supplier", "order_number", "days_open", "vat_held"])
 
-    return {
+    data = {
         "kpis": {
             "approved": funnel["approved"], "pending": funnel["pending"],
             "rejected": funnel["rejected"], "payout": payout, "debt": debt,
@@ -1882,6 +1807,7 @@ def real_supplier(start: date, end: date) -> dict:
         },
         "top": top, "trend": trend, "requests": reqs, "aging": aging, "funnel": funnel,
     }
+    return data, errors
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -1890,6 +1816,8 @@ def real_supplier(start: date, end: date) -> dict:
 if "demo" not in st.session_state:
     st.session_state.demo = True
 
+_ERRORS: list[tuple[str, str]] = []
+
 # ── data-freshness chip: how current are these numbers? (data recency, not session) ──
 _chip = ("display:inline-flex;align-items:center;gap:5px;font-size:.72rem;font-weight:700;"
          "padding:3px 11px;border-radius:999px;margin-top:8px;")
@@ -1897,7 +1825,8 @@ if st.session_state.demo:
     _fresh = (f'<span style="{_chip}color:#9a3412;background:#fff1e6;border:1px solid #ffd9b8">'
               '<span style="font-size:.6rem">●</span> داده‌ی نمونه — بدون اتصال به دیتابیس</span>')
 else:
-    _ts = data_freshness()
+    _ts, _fresh_errs = data_freshness()
+    _ERRORS.extend(_fresh_errs)
     _live = f'{_chip}color:#136c34;background:#e7f9ee;border:1px solid #b6ecc8'
     if _ts is not None:
         _when = f'{j_label(_ts.date(), "full")} · {_ts.strftime("%H:%M").translate(_FA)}'
@@ -1974,7 +1903,7 @@ with st.sidebar:
     elif _gp == "۱ سال اخیر":
         G_START, G_END = _today - timedelta(days=364), _today
     elif _gp == "امسال":
-        G_START, G_END = date(_today.year, 1, 1), _today
+        G_START, G_END = current_jalali_year_start(_today), _today
     else:
         G_START = st.date_input("از تاریخ", value=_today - timedelta(days=89), key="g_sd")
         G_END = st.date_input("تا تاریخ", value=_today, key="g_ed")
@@ -1995,7 +1924,11 @@ if tab == "داشبورد":
     start_date, end_date = G_START, G_END
 
     with st.spinner("در حال بارگذاری داده‌ها..."):
-        D = demo_dashboard(start_date, end_date) if DEMO else real_dashboard(start_date, end_date)
+        if DEMO:
+            D = demo_dashboard(start_date, end_date)
+        else:
+            D, _e = real_dashboard(start_date, end_date)
+            _ERRORS.extend(_e)
 
     # ── KPI cards ──
     k = D["kpis"]
@@ -2009,8 +1942,8 @@ if tab == "داشبورد":
     }
     # mini sparklines for the two flow metrics (state metrics stay clean)
     _rs = D["revenue_series"]
-    _spk_rev = spark_svg((_rs["total"] / 10).tolist(), "#4f46e5") if not _rs.empty else ""
-    _spk_ord = spark_svg(_rs["orders"].tolist(), "#10b981") if (not _rs.empty and "orders" in _rs.columns) else ""
+    _spk_rev = spark_svg((to_float_series(_rs["total"]) / 10.0).tolist(), "#4f46e5") if not _rs.empty else ""
+    _spk_ord = spark_svg(to_float_series(_rs["orders"]).tolist(), "#10b981") if (not _rs.empty and "orders" in _rs.columns) else ""
     cards = (
         kpi_html("💰", *G["indigo"], fa_money(k["revenue"][0]),    "درآمد",            k["revenue"][1], _spk_rev) +
         kpi_html("📦", *G["green"],  fa(k["orders"][0]),           "سفارش تکمیل‌شده",  k["orders"][1], _spk_ord) +
@@ -2045,7 +1978,7 @@ if tab == "داشبورد":
                 card_title("📈 روند فروش")
                 empty_state("داده‌ای برای این بازه وجود ندارد.")
             else:
-                yt = df_rev["total"] / 10                      # toman
+                yt = to_float_series(df_rev["total"]) / 10.0     # toman
                 div, unit = unit_of(float(yt.max()))
                 y_act = yt / div
                 fc = forecast_series(df_rev["d"], y_act.tolist(), horizon=7)
@@ -2080,21 +2013,22 @@ if tab == "داشبورد":
                 st.plotly_chart(style_fig(fig, 250), width="stretch", config=PLOT_CFG)
     with a2:
         with st.container(border=True):
-            card_title("🧾 وضعیت سفارش‌ها")
+            card_title("🧾 وضعیت سفارش‌ها", "کل تاریخ" if not DEMO else "")
             os_df = D["order_status"]
             if os_df.empty:
                 empty_state("سفارشی ثبت نشده.")
             else:
+                _os_vals = to_float_series(os_df["count"])
                 labels = [STATUS.get(s, (str(s),))[0] for s in os_df["status"]]
                 colors = [STATUS.get(s, (s, "#475569", "#e5e7eb"))[1] for s in os_df["status"]]
                 fig = go.Figure(go.Pie(
-                    labels=labels, values=os_df["count"], hole=.62,
+                    labels=labels, values=_os_vals, hole=.62,
                     marker=dict(colors=colors, line=dict(color="#fff", width=2)),
                     textinfo="percent", textfont=dict(family=FONT, size=11),
                     hovertemplate="<b>%{label}</b>: %{value}<extra></extra>",
                 ))
                 fig.update_layout(annotations=[dict(
-                    text=fa(int(os_df["count"].sum())), x=.5, y=.5,
+                    text=fa(int(_os_vals.sum())), x=.5, y=.5,
                     font=dict(size=20, color="#0b1220", family=FONT), showarrow=False)])
                 st.plotly_chart(style_fig(fig, 250, legend=True, lm=12), width="stretch", config=PLOT_CFG)
 
@@ -2103,16 +2037,18 @@ if tab == "داشبورد":
     with b1:
         with st.container(border=True):
             wd = D["weekday"]
-            if wd.empty or wd["total"].sum() == 0:
+            _wd_vals = to_float_series(wd["total"]) if not wd.empty else pd.Series(dtype=float)
+            if wd.empty or _wd_vals.sum() == 0:
                 card_title("📅 فروش بر اساس روز هفته")
                 empty_state("داده‌ای موجود نیست.")
             else:
-                yt = wd["total"] / 10
+                yt = _wd_vals / 10.0
                 div, unit = unit_of(float(yt.max()))
                 card_title("📅 فروش بر اساس روز هفته", unit)
-                ymax = int(wd["total"].idxmax())
-                colors = ["#c7d2fe"] * 7
-                colors[ymax] = "#4f46e5"
+                ymax = int(_wd_vals.idxmax())
+                colors = ["#c7d2fe"] * len(wd)
+                if 0 <= ymax < len(colors):
+                    colors[ymax] = "#4f46e5"
                 fig = go.Figure(go.Bar(
                     x=wd["day"], y=yt / div,
                     marker=dict(color=colors),
@@ -2160,9 +2096,10 @@ if tab == "داشبورد":
     c1, c2 = st.columns([2, 1])
     with c1:
         with st.container(border=True):
-            card_title("🏆 محصولات پرفروش", "بر اساس وزن فروخته‌شده (تن)")
+            card_title("🏆 محصولات پرفروش",
+                       "کل تاریخ · بر اساس وزن فروخته‌شده (تن)" if not DEMO else "بر اساس وزن فروخته‌شده (تن)")
             tp = D["top_products"].copy()
-            tp["وزن"] = pd.to_numeric(tp["وزن"], errors="coerce").fillna(0) / 1000   # کیلوگرم → تن
+            tp["وزن"] = to_float_series(tp["وزن"]) / 1000.0   # کیلوگرم → تن
             if tp.empty or tp["وزن"].sum() == 0:
                 empty_state("هنوز فروش ثبت‌شده‌ای برای محصولات نیست.")
             else:
@@ -2210,12 +2147,13 @@ if tab == "داشبورد":
                 )
             rows = ""
             for _, x in ro.iterrows():
-                rid = str(x["id"]).translate(_FA)
-                cust = x["customer"] if "customer" in x else "—"
+                rid = escape_html(_safe_text(x["id"]).translate(_FA))
+                cust = escape_html(_safe_text(x["customer"] if "customer" in x else None))
+                dt_txt = escape_html(_safe_text(x["date"]))
                 rows += (
                     f"<tr><td>{rid}</td><td>{cust}</td>"
-                    f"<td class='num'>{fa(int(x['amount']) // 10)} تومان</td>"
-                    f"<td>{status_pill(x['status'])}</td><td>{x['date']}</td></tr>"
+                    f"<td class='num'>{fa(to_int(x['amount']) // 10)} تومان</td>"
+                    f"<td>{status_pill(x['status'])}</td><td>{dt_txt}</td></tr>"
                 )
             st.markdown(
                 '<table class="tbl"><thead><tr>'
@@ -2237,7 +2175,11 @@ elif tab == "مالی":
     _fs, _fe = G_START, G_END
 
     with st.spinner("بارگذاری داده مالی..."):
-        F = demo_financial(_fs, _fe) if DEMO else real_financial(_fs, _fe)
+        if DEMO:
+            F = demo_financial(_fs, _fe)
+        else:
+            F, _e = real_financial(_fs, _fe)
+            _ERRORS.extend(_e)
 
     # ── KPI ──
     fk = F["kpis"]
@@ -2263,28 +2205,29 @@ elif tab == "مالی":
     with _ma:
         with st.container(border=True):
             _mdf = F["monthly"]
-            if _mdf.empty or _mdf["revenue"].sum() == 0:
+            _mrev = to_float_series(_mdf["revenue"]) if not _mdf.empty else pd.Series(dtype=float)
+            if _mdf.empty or _mrev.sum() == 0:
                 card_title("📅 درآمد ماهانه")
                 empty_state("داده‌ای موجود نیست.")
             else:
-                _yt = _mdf["revenue"] / 10
+                _yt = _mrev / 10.0
                 _div, _unit = unit_of(float(_yt.max()))
                 card_title("📅 درآمد ماهانه", _unit)
                 _colors_bar = [PAL[i % len(PAL)] for i in range(len(_mdf))]
                 fig = go.Figure(go.Bar(
                     x=_mdf["month"], y=_yt / _div,
                     marker=dict(color=_colors_bar, line=dict(width=0)),
-                    text=[fa(round(v, 1)) for v in _yt / _div],
+                    text=[fa(round(float(v), 1)) for v in _yt / _div],
                     textposition="auto",
                     textfont=dict(color="#fff", size=11, family=FONT),
                     hovertemplate="<b>%{x}</b><br>%{y:,.1f} " + _unit + "<extra></extra>",
                 ))
                 fig.update_layout(barcornerradius=8)
-                fa_axis(fig, (_yt / _div).max(), "y")
+                fa_axis(fig, float((_yt / _div).max()), "y")
                 st.plotly_chart(style_fig(fig, 280, bm=60), width="stretch", config=PLOT_CFG)
     with _mb:
         with st.container(border=True):
-            card_title("🔄 ترکیب تراکنش‌ها", "حجم ریالی")
+            card_title("🔄 ترکیب تراکنش‌ها", "کل تاریخ · حجم ریالی" if not DEMO else "حجم ریالی")
             _tx = F["tx_types"]
             if _tx.empty:
                 empty_state("تراکنشی ثبت نشده.")
@@ -2292,7 +2235,7 @@ elif tab == "مالی":
                 _tx_lbls = [_TX_TYPES.get(str(t), (str(t),))[0] for t in _tx["type"]]
                 _tx_clrs = [_TX_TYPES.get(str(t), (str(t), "#6b7280", "#f1f5f9"))[1] for t in _tx["type"]]
                 fig = go.Figure(go.Pie(
-                    labels=_tx_lbls, values=_tx["volume"], hole=.58,
+                    labels=_tx_lbls, values=to_float_series(_tx["volume"]), hole=.58,
                     marker=dict(colors=_tx_clrs, line=dict(color="#fff", width=2)),
                     textinfo="percent+label", textfont=dict(family=FONT, size=11),
                     hovertemplate="<b>%{label}</b>: %{value:,}<extra></extra>",
@@ -2302,11 +2245,12 @@ elif tab == "مالی":
     # ── Wallet balance trend ──
     with st.container(border=True):
         _wt = F["wallet_trend"]
-        if _wt.empty or _wt["net"].abs().sum() == 0:
+        _wnet = to_float_series(_wt["net"]) if not _wt.empty else pd.Series(dtype=float)
+        if _wt.empty or _wnet.abs().sum() == 0:
             card_title("💹 جریان نقدی کیف‌پول")
             empty_state("واریز یا برداشتی در این بازه ثبت نشده.")
         else:
-            _wb = _wt["net"] / 10
+            _wb = _wnet / 10.0
             _wd, _wu = unit_of(float(_wb.abs().max()))
             card_title("💹 جریان نقدی خالص روزانه", f"{_wu} · واریز منهای برداشت")
             _jx2, _jt2 = jalali_x_ticks(_wt["d"])
@@ -2319,7 +2263,7 @@ elif tab == "مالی":
             ))
             fig.update_layout(barcornerradius=4)
             fig.update_xaxes(tickmode="array", tickvals=_jx2, ticktext=_jt2)
-            fa_axis(fig, float(_y.abs().max()), "y")
+            fa_axis(fig, float(_y.abs().max()), "y", allow_neg=bool((_y < 0).any()))
             st.plotly_chart(style_fig(fig, 220), width="stretch", config=PLOT_CFG)
 
     # ── Monthly table + export ──
@@ -2338,9 +2282,9 @@ elif tab == "مالی":
             _rows_fin = ""
             for _, _r in _mdf.iterrows():
                 _rows_fin += (
-                    f"<tr><td>{_r['month']}</td>"
-                    f"<td class='num'>{fa_money(float(_r['revenue']))}</td>"
-                    f"<td class='num'>{fa(int(_r['orders']))}</td></tr>"
+                    f"<tr><td>{escape_html(_safe_text(_r['month']))}</td>"
+                    f"<td class='num'>{fa_money(to_float(_r['revenue']))}</td>"
+                    f"<td class='num'>{fa(to_int(_r['orders']))}</td></tr>"
                 )
             st.markdown(
                 '<table class="tbl"><thead><tr>'
@@ -2360,7 +2304,11 @@ elif tab == "تحویل و حمل":
         unsafe_allow_html=True,
     )
     with st.spinner("بارگذاری داده تحویل..."):
-        DL = demo_delivery(G_START, G_END) if DEMO else real_delivery(G_START, G_END)
+        if DEMO:
+            DL = demo_delivery(G_START, G_END)
+        else:
+            DL, _e = real_delivery(G_START, G_END)
+            _ERRORS.extend(_e)
 
     _fn = DL["funnel"]
     _dl_delivered = _fn["delivered"] or 1
@@ -2462,16 +2410,20 @@ elif tab == "تحویل و حمل":
                                    key="dl_pending", use_container_width=True)
             _prows = ""
             for _, _x in _pend.head(50).iterrows():
-                _hl = int(_x["hours_left"])
-                if _hl < 0:
-                    _badge = f'<span style="color:#be123c;font-weight:800">{fa(abs(_hl))} ساعت گذشته</span>'
-                elif _hl <= 2:
-                    _badge = f'<span style="color:#b45309;font-weight:800">{fa(_hl)} ساعت مانده</span>'
+                _hl_raw = _x["hours_left"]
+                if _hl_raw is None or pd.isna(_hl_raw):
+                    _badge = '<span style="color:#64748b;font-weight:700">بدون مهلت</span>'
                 else:
-                    _badge = f'<span style="color:#15803d;font-weight:700">{fa(_hl)} ساعت مانده</span>'
+                    _hl = to_int(_hl_raw)
+                    if _hl < 0:
+                        _badge = f'<span style="color:#be123c;font-weight:800">{fa(abs(_hl))} ساعت گذشته</span>'
+                    elif _hl <= 2:
+                        _badge = f'<span style="color:#b45309;font-weight:800">{fa(_hl)} ساعت مانده</span>'
+                    else:
+                        _badge = f'<span style="color:#15803d;font-weight:700">{fa(_hl)} ساعت مانده</span>'
                 _prows += (
-                    f"<tr><td>{str(_x['order']).translate(_FA)}</td>"
-                    f"<td class='num'>{fa(round(float(_x['weight']) / 1000, 1))} تن</td>"
+                    f"<tr><td>{escape_html(_safe_text(_x['order']).translate(_FA))}</td>"
+                    f"<td class='num'>{fa(round(to_float(_x['weight']) / 1000.0, 1))} تن</td>"
                     f"<td>{_badge}</td></tr>"
                 )
             st.markdown(
@@ -2480,6 +2432,11 @@ elif tab == "تحویل و حمل":
                 f'</tr></thead><tbody>{_prows}</tbody></table>',
                 unsafe_allow_html=True,
             )
+            if len(_pend) > 50 or (not DEMO and len(_pend) >= 100):
+                st.caption(
+                    f"نمایش {fa(min(len(_pend), 50))} مورد از {fa(len(_pend))} "
+                    "(کوئری حداکثر ۱۰۰ محموله‌ی نزدیک‌تر به مهلت را می‌آورد)."
+                )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -2492,7 +2449,11 @@ elif tab == "بدهی و تسویه":
         unsafe_allow_html=True,
     )
     with st.spinner("بارگذاری داده بدهی..."):
-        DB = demo_debt(G_START, G_END) if DEMO else real_debt(G_START, G_END)
+        if DEMO:
+            DB = demo_debt(G_START, G_END)
+        else:
+            DB, _e = real_debt(G_START, G_END)
+            _ERRORS.extend(_e)
 
     _hl = DB["holds"]
     _db_cards = (
@@ -2535,13 +2496,16 @@ elif tab == "بدهی و تسویه":
     with _b1:
         with st.container(border=True):
             _tr = DB["trend"]
-            if _tr.empty or (_tr["incurred"].sum() + _tr["repaid"].sum()) == 0:
+            _t_inc = to_float_series(_tr["incurred"]) if not _tr.empty else pd.Series(dtype=float)
+            _t_rep = to_float_series(_tr["repaid"]) if not _tr.empty else pd.Series(dtype=float)
+            if _tr.empty or (_t_inc.sum() + _t_rep.sum()) == 0:
                 card_title("📉 بدهی ایجادشده در برابر بازپرداخت")
                 empty_state("در این بازه ردیفی در دفتر بدهی ثبت نشده.")
             else:
-                _inc = _tr["incurred"] / 10
-                _rep = _tr["repaid"] / 10
-                _dv, _du = unit_of(float(max(_inc.max(), _rep.max())))
+                _inc = _t_inc / 10.0
+                _rep = _t_rep / 10.0
+                _t_max = float(max(_inc.max(), _rep.max()))
+                _dv, _du = unit_of(_t_max)
                 card_title("📉 بدهی ایجادشده در برابر بازپرداخت", _du)
                 _jx4, _jt4 = jalali_x_ticks(_tr["d"])
                 fig = go.Figure()
@@ -2551,6 +2515,7 @@ elif tab == "بدهی و تسویه":
                             marker=dict(color="#10b981", line=dict(width=0)))
                 fig.update_layout(barmode="relative", barcornerradius=4)
                 fig.update_xaxes(tickmode="array", tickvals=_jx4, ticktext=_jt4)
+                fa_axis(fig, _t_max / _dv, "y", allow_neg=True)
                 st.plotly_chart(style_fig(fig, 260, legend=True), width="stretch", config=PLOT_CFG)
     with _b2:
         with st.container(border=True):
@@ -2562,7 +2527,7 @@ elif tab == "بدهی و تسویه":
                 _el = [DEBT_TYPES.get(str(t), (str(t),))[0] for t in _en["type"]]
                 _ec = [DEBT_TYPES.get(str(t), (str(t), "#6b7280"))[1] for t in _en["type"]]
                 fig = go.Figure(go.Pie(
-                    labels=_el, values=_en["amount"], hole=.58,
+                    labels=_el, values=to_float_series(_en["amount"]), hole=.58,
                     marker=dict(colors=_ec, line=dict(color="#fff", width=2)),
                     textinfo="percent+label", textfont=dict(family=FONT, size=11),
                     hovertemplate="<b>%{label}</b>: %{value:,}<extra></extra>",
@@ -2608,15 +2573,14 @@ elif tab == "بدهی و تسویه":
                                    key="dl_debtors", use_container_width=True)
             _drows = ""
             for _, _x in _debtors.head(60).iterrows():
-                _bal = float(_x["debt_balance"])
-                _lim = float(_x["credit_limit"])
-                # سقفِ صفر = اعتبارِ صفر (همان قاعده‌ی DebtEngine)، نه «بی‌سقف»
+                _bal = to_float(_x["debt_balance"])
+                _lim = to_float(_x["credit_limit"])
                 if _bal > _lim:
                     _room = f'<span style="color:#be123c;font-weight:800">عبور از سقف — {fa_money(_bal - _lim)}</span>'
                 else:
                     _room = f'<span style="color:#15803d;font-weight:700">{fa_money(_lim - _bal)} باقی‌مانده</span>'
                 _drows += (
-                    f"<tr><td>{str(_x['mobile']).translate(_FA)}</td>"
+                    f"<tr><td>{escape_html(_safe_text(_x['mobile']).translate(_FA))}</td>"
                     f"<td class='num'>{fa_money(_bal)}</td>"
                     f"<td class='num'>{fa_money(_lim) if _lim > 0 else 'بدون اعتبار'}</td>"
                     f"<td>{_room}</td></tr>"
@@ -2627,8 +2591,11 @@ elif tab == "بدهی و تسویه":
                 f'</tr></thead><tbody>{_drows}</tbody></table>',
                 unsafe_allow_html=True,
             )
-            if len(_debtors) > 60:
-                st.caption(f"نمایش ۶۰ مورد از {fa(len(_debtors))} بدهکار")
+            if len(_debtors) > 60 or DB["debtors_count"] > len(_debtors):
+                st.caption(
+                    f"نمایش {fa(min(len(_debtors), 60))} مورد از {fa(DB['debtors_count'])} بدهکار "
+                    "(کوئری حداکثر ۱۰۰ بدهکار بزرگ‌تر را می‌آورد)."
+                )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -2641,7 +2608,11 @@ elif tab == "رفتار و جستجو":
         unsafe_allow_html=True,
     )
     with st.spinner("بارگذاری..."):
-        B = demo_behavior(G_START, G_END) if DEMO else real_behavior(G_START, G_END)
+        if DEMO:
+            B = demo_behavior(G_START, G_END)
+        else:
+            B, _e = real_behavior(G_START, G_END)
+            _ERRORS.extend(_e)
 
     cards = (
         kpi_html("🔎", "linear-gradient(135deg,#4f46e5,#6366f1)", "rgba(79,70,229,.34)",
@@ -2658,20 +2629,26 @@ elif tab == "رفتار و جستجو":
     if B.get("search_since"):
         st.caption(f"🔎 جستجوها فقط {fa(SEARCH_RETENTION_DAYS)} روز نگه‌داری می‌شوند؛ آمارِ جستجو "
                    f"از {j_label(B['search_since'], 'full')} است، نه از ابتدای بازه.")
+    if not DEMO:
+        st.caption(
+            "⏱️ توجه: جستجو، سبد و سفارش بر مبنای روز تهران محاسبه می‌شوند، ولی شاخص «بازدید → خرید» "
+            "از `product_view_daily.view_date` / `DATE(viewed_at)` به UTC می‌خواند."
+        )
 
     with st.container(border=True):
         card_title("📈 حجم جستجوی روزانه")
         tr = B["trend"]
-        if tr.empty or tr["count"].sum() == 0:
+        _tr_cnt = to_float_series(tr["count"]) if not tr.empty else pd.Series(dtype=float)
+        if tr.empty or _tr_cnt.sum() == 0:
             empty_state("داده‌ای موجود نیست.")
         else:
             fig = go.Figure(go.Scatter(
-                x=tr["d"], y=tr["count"], mode="lines",
+                x=tr["d"], y=_tr_cnt, mode="lines",
                 fill="tozeroy", fillcolor="rgba(79,70,229,.08)",
                 line=dict(color="#4f46e5", width=2.5, shape="spline"),
                 hovertemplate="<b>%{x|%Y/%m/%d}</b><br>%{y} جستجو<extra></extra>",
             ))
-            fa_axis(fig, tr["count"].max(), "y")
+            fa_axis(fig, float(_tr_cnt.max()), "y")
             st.plotly_chart(style_fig(fig, 220), width="stretch", config=PLOT_CFG)
 
     s1, s2 = st.columns(2)
@@ -2682,16 +2659,18 @@ elif tab == "رفتار و جستجو":
             if tp.empty:
                 empty_state("داده‌ای موجود نیست.")
             else:
+                tp = tp.copy()
+                tp["count"] = to_float_series(tp["count"])
                 tp = tp.sort_values("count")
                 fig = go.Figure(go.Bar(
                     x=tp["count"], y=tp["q"], orientation="h",
                     marker=dict(color="#4f46e5"),
-                    text=[fa(int(v)) for v in tp["count"]], textposition="auto",
+                    text=[fa(to_int(v)) for v in tp["count"]], textposition="auto",
                     textfont=dict(color="#fff", family=FONT, size=11),
                     hovertemplate="<b>%{y}</b><br>%{x} بار<extra></extra>",
                 ))
                 fig.update_layout(barcornerradius=6)
-                fa_axis(fig, tp["count"].max(), "x")
+                fa_axis(fig, float(tp["count"].max()), "x")
                 st.plotly_chart(style_fig(fig, 280, lm=150), width="stretch", config=PLOT_CFG)
     with s2:
         with st.container(border=True):
@@ -2700,16 +2679,18 @@ elif tab == "رفتار و جستجو":
             if zr.empty:
                 st.success("هیچ جستجوی بدون‌نتیجه‌ای ثبت نشده.")
             else:
+                zr = zr.copy()
+                zr["count"] = to_float_series(zr["count"])
                 zr = zr.sort_values("count")
                 fig = go.Figure(go.Bar(
                     x=zr["count"], y=zr["q"], orientation="h",
                     marker=dict(color="#e11d48"),
-                    text=[fa(int(v)) for v in zr["count"]], textposition="auto",
+                    text=[fa(to_int(v)) for v in zr["count"]], textposition="auto",
                     textfont=dict(color="#fff", family=FONT, size=11),
                     hovertemplate="<b>%{y}</b><br>%{x} بار بدون نتیجه<extra></extra>",
                 ))
                 fig.update_layout(barcornerradius=6)
-                fa_axis(fig, zr["count"].max(), "x")
+                fa_axis(fig, float(zr["count"].max()), "x")
                 st.plotly_chart(style_fig(fig, 280, lm=150), width="stretch", config=PLOT_CFG)
 
 
@@ -2739,41 +2720,55 @@ elif tab == "نگه‌داشت مشتری":
     )
 
     with st.spinner("محاسبه کوهورت..."):
-        ret, sizes = demo_cohort() if DEMO else real_cohort()
+        if DEMO:
+            ret, sizes = demo_cohort()
+        else:
+            ret, sizes, _e = real_cohort()
+            _ERRORS.extend(_e)
 
     if ret.empty:
         empty_state("برای محاسبه نگه‌داشت، حداقل به چند ماه سفارش موفق نیاز است (یا حالت داده نمونه را روشن کن).", icon="🗓️")
-        st.stop()
+    else:
+        with st.container(border=True):
+            card_title("🗓️ ماتریس نگه‌داشت کوهورت", "درصد بازگشت")
+            z = ret.values.astype(float)
+            x_cols = list(ret.columns)
+            ylab = [f"{c}  ({fa(to_int(sz))})" for c, sz in zip(ret.index, sizes)]
+            annotations = []
+            for r_i, row in enumerate(z):
+                for c_i, val in enumerate(row):
+                    if pd.notna(val) and math.isfinite(float(val)):
+                        ink = "#ffffff" if float(val) >= 50.0 else "#1e1b4b"
+                        annotations.append(dict(
+                            x=x_cols[c_i], y=ylab[r_i],
+                            text=fa(round(float(val), 1)) + "٪",
+                            showarrow=False,
+                            font=dict(family=FONT, size=11, color=ink),
+                        ))
+            fig = go.Figure(go.Heatmap(
+                z=z, x=x_cols, y=ylab,
+                colorscale=[[0, "#eef2ff"], [0.4, "#a5b4fc"], [0.7, "#6366f1"], [1, "#4338ca"]],
+                zmin=0, zmax=100,
+                hovertemplate="کوهورت %{y}<br>%{x}: %{z:.1f}٪<extra></extra>",
+                xgap=4, ygap=4, showscale=False,
+            ))
+            fig.update_layout(annotations=annotations)
+            fig.update_yaxes(autorange="reversed")
+            st.plotly_chart(style_fig(fig, 340, lm=140), width="stretch", config=PLOT_CFG)
 
-    with st.container(border=True):
-        card_title("🗓️ ماتریس نگه‌داشت کوهورت", "درصد بازگشت")
-        z = ret.values.astype(float)
-        txt = [["" if pd.isna(v) else fa(round(v, 1)) + "٪" for v in row] for row in z]
-        ylab = [f"{c}  ({fa(int(sz))})" for c, sz in zip(ret.index, sizes)]
-        fig = go.Figure(go.Heatmap(
-            z=z, x=list(ret.columns), y=ylab,
-            colorscale=[[0, "#eef2ff"], [0.4, "#a5b4fc"], [0.7, "#6366f1"], [1, "#4338ca"]],
-            zmin=0, zmax=100,
-            text=txt, texttemplate="%{text}",
-            textfont=dict(family=FONT, size=11, color="#fff"),
-            hovertemplate="کوهورت %{y}<br>%{x}: %{z:.1f}٪<extra></extra>",
-            xgap=4, ygap=4, showscale=False,
-        ))
-        fig.update_yaxes(autorange="reversed")
-        st.plotly_chart(style_fig(fig, 340, lm=140), width="stretch", config=PLOT_CFG)
-
-    with st.container(border=True):
-        card_title("📉 منحنی میانگین نگه‌داشت", "میانگین همهٔ کوهورت‌ها")
-        mean_ret = ret.mean(axis=0, skipna=True)
-        fig = go.Figure(go.Scatter(
-            x=list(ret.columns), y=mean_ret.values, mode="lines+markers",
-            line=dict(color="#4f46e5", width=3, shape="spline"),
-            marker=dict(size=9, color="#4f46e5", line=dict(color="#fff", width=2)),
-            text=[fa(round(v, 1)) + "٪" for v in mean_ret.values],
-            hovertemplate="<b>%{x}</b><br>%{y:.1f}٪ بازگشت<extra></extra>",
-        ))
-        fa_axis(fig, float(mean_ret.max()), "y")
-        st.plotly_chart(style_fig(fig, 240), width="stretch", config=PLOT_CFG)
+        with st.container(border=True):
+            card_title("📉 منحنی میانگین نگه‌داشت", "میانگین همهٔ کوهورت‌ها")
+            mean_ret = ret.mean(axis=0, skipna=True)
+            fig = go.Figure(go.Scatter(
+                x=list(ret.columns), y=mean_ret.values, mode="lines+markers",
+                line=dict(color="#4f46e5", width=3, shape="spline"),
+                marker=dict(size=9, color="#4f46e5", line=dict(color="#fff", width=2)),
+                text=["" if pd.isna(v) else fa(round(float(v), 1)) + "٪" for v in mean_ret.values],
+                hovertemplate="<b>%{x}</b><br>%{y:.1f}٪ بازگشت<extra></extra>",
+            ))
+            _mmax = float(mean_ret.max()) if mean_ret.notna().any() else 0.0
+            fa_axis(fig, _mmax, "y")
+            st.plotly_chart(style_fig(fig, 240), width="stretch", config=PLOT_CFG)
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -2787,86 +2782,95 @@ elif tab == "موجودی انبار":
     )
 
     with st.spinner("دریافت داده‌ها..."):
-        inv = demo_inventory() if DEMO else real_inventory()
+        if DEMO:
+            inv = demo_inventory()
+        else:
+            inv, _e = real_inventory()
+            _ERRORS.extend(_e)
 
     if inv.empty:
         empty_state("هنوز پیش‌بینی موجودی محاسبه نشده — job PredictInventoryNeeds را اجرا کن (یا حالت داده نمونه را روشن کن).", icon="📦")
-        st.stop()
+    else:
+        PRI = {
+            "critical": ("بحرانی", "linear-gradient(135deg,#e11d48,#f43f5e)", "rgba(225,29,72,.3)", "#be123c", "#ffe4e6"),
+            "high":     ("بالا",   "linear-gradient(135deg,#d97706,#f59e0b)", "rgba(217,119,6,.3)", "#b45309", "#fef3c7"),
+            "normal":   ("معمولی", "linear-gradient(135deg,#4f46e5,#6366f1)", "rgba(79,70,229,.3)", "#3730a3", "#e0e7ff"),
+            "low":      ("پایین",  "linear-gradient(135deg,#059669,#10b981)", "rgba(5,150,105,.3)", "#15803d", "#dcfce7"),
+        }
 
-    PRI = {
-        "critical": ("بحرانی", "linear-gradient(135deg,#e11d48,#f43f5e)", "rgba(225,29,72,.3)", "#be123c", "#ffe4e6"),
-        "high":     ("بالا",   "linear-gradient(135deg,#d97706,#f59e0b)", "rgba(217,119,6,.3)", "#b45309", "#fef3c7"),
-        "normal":   ("معمولی", "linear-gradient(135deg,#4f46e5,#6366f1)", "rgba(79,70,229,.3)", "#3730a3", "#e0e7ff"),
-        "low":      ("پایین",  "linear-gradient(135deg,#059669,#10b981)", "rgba(5,150,105,.3)", "#15803d", "#dcfce7"),
-    }
-
-    counts = inv["priority"].value_counts().to_dict()
-    cards = "".join(
-        kpi_html("📦", PRI[key][1], PRI[key][2], fa(counts.get(key, 0)), f"اولویت {PRI[key][0]}", None)
-        for key in ["critical", "high", "normal", "low"]
-    )
-    st.markdown(
-        f'<div class="kpi-grid" style="grid-template-columns:repeat(4,1fr)">{cards}</div>',
-        unsafe_allow_html=True,
-    )
-
-    opts = ["همه"] + [p for p in ["critical", "high", "normal", "low"] if p in inv["priority"].values]
-    labels = {"همه": "همه", **{kk: PRI[kk][0] for kk in PRI}}
-    sel = st.segmented_control(
-        "فیلتر", opts, default="همه", key="inv_filter",
-        format_func=lambda x: labels.get(x, x), label_visibility="collapsed",
-    )
-
-    sel = sel or "همه"
-    fdf = inv if sel == "همه" else inv[inv["priority"] == sel]
-
-    with st.container(border=True):
-        card_title("📊 تقاضای پیش‌بینی‌شده به تفکیک محصول")
-        fig = go.Figure()
-        for key in ["critical", "high", "normal", "low"]:
-            d = fdf[fdf["priority"] == key]
-            if not d.empty:
-                fig.add_trace(go.Bar(
-                    name=PRI[key][0], y=d["محصول"], x=d["تقاضای_۷_روز"], orientation="h",
-                    marker=dict(color=PRI[key][3]),
-                    hovertemplate="<b>%{y}</b><br>تقاضا: %{x}<extra></extra>",
-                ))
-        fig.update_layout(barmode="stack", barcornerradius=6,
-                          legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="right", x=1))
-        if not fdf.empty:
-            tot_by_prod = fdf.groupby("محصول")["تقاضای_۷_روز"].sum().max()
-            fa_axis(fig, tot_by_prod, "x")
-        st.plotly_chart(style_fig(fig, max(320, 30 * len(fdf)), legend=True, lm=155, tm=34),
-                        width="stretch", config=PLOT_CFG)
-
-    st.markdown("<div style='height:.4rem'></div>", unsafe_allow_html=True)
-
-    with st.container(border=True):
-        _ih1, _ih2 = st.columns([4, 1])
-        with _ih1:
-            card_title("📋 جدول کامل موجودی")
-        with _ih2:
-            st.download_button(
-                "⬇ CSV", df_csv(fdf.drop(columns=["priority"])), "inventory.csv", "text/csv",
-                key="dl_inv", use_container_width=True,
-            )
-        rows = ""
-        for _, x in fdf.iterrows():
-            lbl, _, _, fg, bg = PRI.get(x["priority"], ("—", "", "", "#475569", "#f1f5f9"))
-            pill = f'<span class="pill" style="color:{fg};background:{bg}">{lbl}</span>'
-            rows += (
-                f"<tr><td>{x['محصول']}</td><td>{x['واریانت']}</td><td>{str(x['SKU']).translate(_FA)}</td>"
-                f"<td>{fa(int(x['موجودی_فعلی']))}</td><td>{fa(int(x['سرعت_فروش']))}</td>"
-                f"<td>{fa(int(x['تقاضای_۷_روز']))}</td><td><b>{fa(int(x['پیشنهاد_شارژ']))}</b></td>"
-                f"<td>{pill}</td><td style='color:#94a3b8'>{x['وضعیت']}</td></tr>"
-            )
+        counts = inv["priority"].value_counts().to_dict()
+        cards = "".join(
+            kpi_html("📦", PRI[key][1], PRI[key][2], fa(counts.get(key, 0)), f"اولویت {PRI[key][0]}", None)
+            for key in ["critical", "high", "normal", "low"]
+        )
         st.markdown(
-            '<table class="tbl"><thead><tr>'
-            '<th>محصول</th><th>واریانت</th><th>SKU</th><th>موجودی</th><th>سرعت فروش</th>'
-            '<th>تقاضای ۷ روز</th><th>پیشنهاد شارژ</th><th>اولویت</th><th>وضعیت</th>'
-            f'</tr></thead><tbody>{rows}</tbody></table>',
+            f'<div class="kpi-grid" style="grid-template-columns:repeat(4,1fr)">{cards}</div>',
             unsafe_allow_html=True,
         )
+
+        opts = ["همه"] + [p for p in ["critical", "high", "normal", "low"] if p in inv["priority"].values]
+        labels = {"همه": "همه", **{kk: PRI[kk][0] for kk in PRI}}
+        sel = st.segmented_control(
+            "فیلتر", opts, default="همه", key="inv_filter",
+            format_func=lambda x: labels.get(x, x), label_visibility="collapsed",
+        )
+
+        sel = sel or "همه"
+        fdf = (inv if sel == "همه" else inv[inv["priority"] == sel]).copy()
+        fdf["تقاضای_۷_روز"] = to_float_series(fdf["تقاضای_۷_روز"])
+
+        with st.container(border=True):
+            card_title("📊 تقاضای پیش‌بینی‌شده به تفکیک محصول")
+            fig = go.Figure()
+            for key in ["critical", "high", "normal", "low"]:
+                d = fdf[fdf["priority"] == key]
+                if not d.empty:
+                    fig.add_trace(go.Bar(
+                        name=PRI[key][0], y=d["محصول"], x=d["تقاضای_۷_روز"], orientation="h",
+                        marker=dict(color=PRI[key][3]),
+                        hovertemplate="<b>%{y}</b><br>تقاضا: %{x}<extra></extra>",
+                    ))
+            fig.update_layout(barmode="stack", barcornerradius=6,
+                              legend=dict(orientation="h", yanchor="bottom", y=1.03, xanchor="right", x=1))
+            if not fdf.empty:
+                tot_by_prod = float(fdf.groupby("محصول")["تقاضای_۷_روز"].sum().max())
+                fa_axis(fig, tot_by_prod, "x")
+            st.plotly_chart(style_fig(fig, max(320, 30 * len(fdf)), legend=True, lm=155, tm=34),
+                            width="stretch", config=PLOT_CFG)
+
+        st.markdown("<div style='height:.4rem'></div>", unsafe_allow_html=True)
+
+        with st.container(border=True):
+            _ih1, _ih2 = st.columns([4, 1])
+            with _ih1:
+                card_title("📋 جدول کامل موجودی")
+            with _ih2:
+                st.download_button(
+                    "⬇ CSV", df_csv(fdf.drop(columns=["priority"])), "inventory.csv", "text/csv",
+                    key="dl_inv", use_container_width=True,
+                )
+            rows = ""
+            for _, x in fdf.iterrows():
+                lbl, _, _, fg, bg = PRI.get(x["priority"], ("—", "", "", "#475569", "#f1f5f9"))
+                pill = f'<span class="pill" style="color:{fg};background:{bg}">{lbl}</span>'
+                rows += (
+                    f"<tr><td>{escape_html(_safe_text(x['محصول']))}</td>"
+                    f"<td>{escape_html(_safe_text(x['واریانت']))}</td>"
+                    f"<td>{escape_html(_safe_text(x['SKU']).translate(_FA))}</td>"
+                    f"<td>{fa(to_int(x['موجودی_فعلی']))}</td>"
+                    f"<td>{fa(round(to_float(x['سرعت_فروش']), 1))}</td>"
+                    f"<td>{fa(to_int(x['تقاضای_۷_روز']))}</td>"
+                    f"<td><b>{fa(to_int(x['پیشنهاد_شارژ']))}</b></td>"
+                    f"<td>{pill}</td>"
+                    f"<td style='color:#94a3b8'>{escape_html(_safe_text(x['وضعیت']))}</td></tr>"
+                )
+            st.markdown(
+                '<table class="tbl"><thead><tr>'
+                '<th>محصول</th><th>واریانت</th><th>SKU</th><th>موجودی</th><th>سرعت فروش</th>'
+                '<th>تقاضای ۷ روز</th><th>پیشنهاد شارژ</th><th>اولویت</th><th>وضعیت</th>'
+                f'</tr></thead><tbody>{rows}</tbody></table>',
+                unsafe_allow_html=True,
+            )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -2879,7 +2883,11 @@ elif tab == "بازگشت مشتری":
         unsafe_allow_html=True,
     )
     with st.spinner("بارگذاری..."):
-        WB = demo_winback() if DEMO else real_winback()
+        if DEMO:
+            WB = demo_winback()
+        else:
+            WB, _e = real_winback()
+            _ERRORS.extend(_e)
 
     # ── KPI cards ──
     cards = (
@@ -2943,14 +2951,9 @@ elif tab == "بازگشت مشتری":
         # ── Recency distribution bar ──
         with st.container(border=True):
             card_title("📊 توزیع روزهای غیبت مشتریان در خطر")
-            bins_lo = [0, 60, 90, 120, 180, 365]
-            bins_hi = [60, 90, 120, 180, 365, 9999]
             bin_lbl = ["زیر ۶۰ روز", "۶۰–۹۰ روز", "۹۰–۱۲۰ روز", "۱۲۰–۱۸۰ روز", "۱۸۰–۳۶۵ روز", "بالای ۱ سال"]
             bin_clr = ["#f59e0b", "#fb923c", "#ef4444", "#dc2626", "#be123c", "#9f1239"]
-            cnts = [
-                int(((wb_customers["recency_days"] > lo) & (wb_customers["recency_days"] <= hi)).sum())
-                for lo, hi in zip(bins_lo, bins_hi)
-            ]
+            cnts = bucket_counts(wb_customers["recency_days"], [60, 90, 120, 180, 365])
             fig = go.Figure(go.Bar(
                 x=bin_lbl, y=cnts, marker=dict(color=bin_clr),
                 text=[fa(c) for c in cnts], textposition="auto",
@@ -2990,11 +2993,11 @@ elif tab == "بازگشت مشتری":
                 pill = f'<span class="pill" style="color:{fg};background:{bg}">{seg_lbl}</span>'
                 rows += (
                     f"<tr>"
-                    f"<td>{str(x['mobile']).translate(_FA)}</td>"
+                    f"<td>{escape_html(_safe_text(x['mobile']).translate(_FA))}</td>"
                     f"<td>{pill}</td>"
-                    f"<td style='font-weight:700;color:#b45309'>{fa(int(x['recency_days']))} روز</td>"
-                    f"<td>{fa(int(x['frequency']))} بار</td>"
-                    f"<td>{fa_money(float(x['monetary_total']))}</td>"
+                    f"<td style='font-weight:700;color:#b45309'>{fa(to_int(x['recency_days']))} روز</td>"
+                    f"<td>{fa(to_int(x['frequency']))} بار</td>"
+                    f"<td>{fa_money(to_float(x['monetary_total']))}</td>"
                     f"</tr>"
                 )
             st.markdown(
@@ -3003,8 +3006,12 @@ elif tab == "بازگشت مشتری":
                 f'</tr></thead><tbody>{rows}</tbody></table>',
                 unsafe_allow_html=True,
             )
-            if len(wb_customers) > 60:
-                st.caption(f"نمایش ۶۰ مورد از {fa(len(wb_customers))} مشتری")
+            _wb_total = sum(WB["counts"].values())
+            if len(wb_customers) > 60 or _wb_total > len(wb_customers):
+                st.caption(
+                    f"KPIها و نمودار دایره‌ای کل {fa(_wb_total)} مشتری در خطر را پوشش می‌دهند؛ "
+                    f"هیستوگرام و جدول حداکثر ۲۰۰ مشتری تازه‌تر را می‌خوانند و جدول {fa(min(len(wb_customers), 60))} ردیف اول را نشان می‌دهد."
+                )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -3017,7 +3024,11 @@ elif tab == "رهاسازی سبد":
         unsafe_allow_html=True,
     )
     with st.spinner("بارگذاری..."):
-        AB = demo_abandonment() if DEMO else real_abandonment(G_START, G_END)
+        if DEMO:
+            AB = demo_abandonment()
+        else:
+            AB, _e = real_abandonment(G_START, G_END)
+            _ERRORS.extend(_e)
 
     # ── KPI cards ──
     _ab_cards = (
@@ -3063,12 +3074,9 @@ elif tab == "رهاسازی سبد":
             with st.container(border=True):
                 card_title("⏱️ مدت گذشته از انقضای سبد",
                            "هرچه تازه‌تر، شانس بازیابی بیشتر")
-                _lo = [-1, 24, 72, 168, 336]
-                _hi = [24, 72, 168, 336, 999999]
                 _lbl = ["زیر ۱ روز", "۱–۳ روز", "۳–۷ روز", "۱–۲ هفته", "بیش از ۲ هفته"]
                 _clr = ["#16a34a", "#f59e0b", "#fb923c", "#ef4444", "#9f1239"]
-                _cnt = [int(((ab_carts["hours_since"] > lo) & (ab_carts["hours_since"] <= hi)).sum())
-                        for lo, hi in zip(_lo, _hi)]
+                _cnt = bucket_counts(ab_carts["hours_since"], [24, 72, 168, 336])
                 fig = go.Figure(go.Bar(
                     x=_lbl, y=_cnt, marker=dict(color=_clr),
                     text=[fa(c) for c in _cnt], textposition="auto",
@@ -3108,13 +3116,13 @@ elif tab == "رهاسازی سبد":
                 )
             rows = ""
             for _, x in ab_carts.head(60).iterrows():
-                _hrs = max(int(x["hours_since"]), 0)
+                _hrs = max(to_int(x["hours_since"]), 0)
                 _idle = f"{fa(_hrs)} ساعت" if _hrs < 48 else f"{fa(_hrs // 24)} روز"
                 rows += (
                     f"<tr>"
-                    f"<td>{str(x['mobile']).translate(_FA)}</td>"
-                    f"<td>{fa(int(x['items']))} قلم</td>"
-                    f"<td class='num'>{fa_money(float(x['cart_value']))}</td>"
+                    f"<td>{escape_html(_safe_text(x['mobile']).translate(_FA))}</td>"
+                    f"<td>{fa(to_int(x['items']))} قلم</td>"
+                    f"<td class='num'>{fa_money(to_float(x['cart_value']))}</td>"
                     f"<td style='color:#b45309;font-weight:700'>{_idle}</td>"
                     f"</tr>"
                 )
@@ -3124,8 +3132,11 @@ elif tab == "رهاسازی سبد":
                 f'</tr></thead><tbody>{rows}</tbody></table>',
                 unsafe_allow_html=True,
             )
-            if len(ab_carts) > 60:
-                st.caption(f"نمایش ۶۰ مورد از {fa(len(ab_carts))} سبد")
+            if len(ab_carts) > 60 or AB["abandoned"] > len(ab_carts):
+                st.caption(
+                    f"KPIها کل {fa(AB['abandoned'])} سبد رهاشده‌ی بازه را می‌شمارند؛ "
+                    f"نمودار، جدول و CSV به ۲۰۰ سبد پرارزش‌تر محدودند و جدول {fa(min(len(ab_carts), 60))} ردیف اول را نشان می‌دهد."
+                )
 
 
 
@@ -3133,11 +3144,15 @@ elif tab == "رهاسازی سبد":
 # ═══════════════════════════════════════════════════════════════════════════════
 # PAGE 10 — Supplier (تأمین‌کننده)
 # ═══════════════════════════════════════════════════════════════════════════════
-if tab == "تأمین‌کننده":
+elif tab == "تأمین‌کننده":
     start_date, end_date = G_START, G_END
 
     with st.spinner("در حال بارگذاری داده‌ها..."):
-        S = demo_supplier(start_date, end_date) if DEMO else real_supplier(start_date, end_date)
+        if DEMO:
+            S = demo_supplier(start_date, end_date)
+        else:
+            S, _e = real_supplier(start_date, end_date)
+            _ERRORS.extend(_e)
 
     k = S["kpis"]
     G = {
@@ -3149,7 +3164,8 @@ if tab == "تأمین‌کننده":
         "amber":  ("linear-gradient(135deg,#d97706,#f59e0b)", "rgba(217,119,6,.32)"),
     }
     _t = S["trend"]
-    _spk = spark_svg((_t["payout"] / 10).tolist(), "#10b981") if not _t.empty else ""
+    _tp_ser = to_float_series(_t["payout"]) if not _t.empty else pd.Series(dtype=float)
+    _spk = spark_svg((_tp_ser / 10.0).tolist(), "#10b981") if not _t.empty else ""
     cards = (
         kpi_html("🏭", *G["indigo"], fa(k["approved"]),          "تأمین‌کننده فعال",   None) +
         kpi_html("💵", *G["green"],  fa_money(k["payout"]),      "تسویه در بازه",      None, _spk) +
@@ -3180,11 +3196,11 @@ if tab == "تأمین‌کننده":
     a1, a2 = st.columns([2, 1])
     with a1:
         with st.container(border=True):
-            if _t.empty:
+            if _t.empty or _tp_ser.sum() == 0:
                 card_title("💵 روند تسویه با تأمین‌کننده")
                 empty_state("در این بازه هیچ سفارشی تسویه نشده است.")
             else:
-                yt = _t["payout"] / 10                      # toman
+                yt = _tp_ser / 10.0                         # toman
                 div, unit = unit_of(float(yt.max()))
                 card_title("💵 روند تسویه با تأمین‌کننده", f"مبنا: تاریخ تسویه باسکول · {unit}")
                 fig = go.Figure()
@@ -3232,12 +3248,12 @@ if tab == "تأمین‌کننده":
             card_title("🏆 تأمین‌کننده‌های برتر", "بر اساس مبلغِ خالصِ پرداختی در بازه")
             rows = ""
             for _, x in top.iterrows():
-                _w = float(x["weight"] or 0)
+                _w = to_float(x["weight"])
                 rows += (
-                    f"<tr><td>{html.escape(str(x['supplier'] or '—'))}</td>"
-                    f"<td>{fa(int(x['orders']))}</td>"
-                    f"<td class='num'>{fa_money(float(x['net_payout']))}</td>"
-                    f"<td class='num'>{fa(round(_w / 1000, 1))} تن</td></tr>"
+                    f"<tr><td>{escape_html(_safe_text(x['supplier']))}</td>"
+                    f"<td>{fa(to_int(x['orders']))}</td>"
+                    f"<td class='num'>{fa_money(to_float(x['net_payout']))}</td>"
+                    f"<td class='num'>{fa(round(_w / 1000.0, 1))} تن</td></tr>"
                 )
             st.markdown(
                 '<table class="tbl"><thead><tr>'
@@ -3261,13 +3277,13 @@ if tab == "تأمین‌کننده":
                 rows = ""
                 for _, x in reqs.iterrows():
                     label, color = SUP_REQ_TYPES.get(
-                        x["type"], (str(x["type"]), "#6b7280"))
-                    _h = max(int(x["age_hours"] or 0), 0)
+                        x["type"], (escape_html(_safe_text(x["type"])), "#6b7280"))
+                    _h = max(to_int(x["age_hours"]), 0)
                     _age = f"{fa(_h)} ساعت" if _h < 48 else f"{fa(_h // 24)} روز"
                     _late = "color:#9f1239;font-weight:800" if _h >= 48 else "color:#64748b"
                     rows += (
                         f"<tr><td><span style='color:{color};font-weight:700'>{label}</span></td>"
-                        f"<td>{html.escape(str(x['supplier'] or '—'))}</td>"
+                        f"<td>{escape_html(_safe_text(x['supplier']))}</td>"
                         f"<td style='{_late}'>{_age}</td></tr>"
                     )
                 st.markdown(
@@ -3276,6 +3292,10 @@ if tab == "تأمین‌کننده":
                     f'</tr></thead><tbody>{rows}</tbody></table>',
                     unsafe_allow_html=True,
                 )
+                if k["open_requests"] > len(reqs):
+                    st.caption(
+                        f"نمایش {fa(len(reqs))} درخواست قدیمی‌تر از مجموع {fa(k['open_requests'])} درخواست باز."
+                    )
                 st.caption(
                     "تأییدِ «لغو سفارش» خودش سفارش را لغو نمی‌کند — فقط درخواست را "
                     "می‌بندد. لغوِ واقعی از مسیرِ force-cancel و با تیکت و دلیل انجام می‌شود."
@@ -3290,14 +3310,14 @@ if tab == "تأمین‌کننده":
                 card_title("🧾 منتظر سند مؤدیان", "مالیاتِ قفل‌شده تا ارسالِ سند O")
                 rows = ""
                 for _, x in aging.iterrows():
-                    _d = int(x["days_open"] or 0)
+                    _d = to_int(x["days_open"])
                     _c = "#9f1239" if _d >= 14 else ("#b45309" if _d >= 7 else "#64748b")
                     rows += (
-                        f"<tr><td>{html.escape(str(x['supplier'] or '—'))}</td>"
+                        f"<tr><td>{escape_html(_safe_text(x['supplier']))}</td>"
                         f"<td style='direction:ltr;text-align:left'>"
-                        f"{html.escape(str(x['order_number'] or '—'))}</td>"
+                        f"{escape_html(_safe_text(x['order_number']))}</td>"
                         f"<td style='color:{_c};font-weight:700'>{fa(_d)} روز</td>"
-                        f"<td class='num'>{fa_money(float(x['vat_held'] or 0))}</td></tr>"
+                        f"<td class='num'>{fa_money(to_float(x['vat_held']))}</td></tr>"
                     )
                 st.markdown(
                     '<table class="tbl"><thead><tr>'
@@ -3305,6 +3325,10 @@ if tab == "تأمین‌کننده":
                     f'</tr></thead><tbody>{rows}</tbody></table>',
                     unsafe_allow_html=True,
                 )
+                if k["awaiting_doc_o"] > len(aging):
+                    st.caption(
+                        f"نمایش {fa(len(aging))} سفارش قدیمی‌تر از مجموع {fa(k['awaiting_doc_o'])} سفارش بدون سند O."
+                    )
 
 
 # ═══════════════════════════════════════════════════════════════════════════════
@@ -3320,14 +3344,13 @@ if not DEMO and _ERRORS:
         expanded=False,
     ):
         st.caption(
-            "بخش‌های زیر به‌جای داده، خالی نمایش داده شدند — معمولاً نشانهٔ نبودِ "
-            "جدول/ستون یا اجرانشدنِ job مربوطه است، نه خرابیِ پنل."
+            "بخش‌های زیر به‌جای داده، خالی نمایش داده شدند — جزئیات کامل در لاگ سرور ثبت شده است."
         )
         for _where, _msg in _seen:
             st.markdown(
                 '<div style="padding:.35rem 0;border-bottom:1px solid #f1f2f6">'
-                f'<b style="color:#0b1220;font-size:.84rem">{html.escape(_where)}</b>'
+                f'<b style="color:#0b1220;font-size:.84rem">{escape_html(_where)}</b>'
                 '<div style="color:#9f1239;font-size:.76rem;direction:ltr;text-align:left;'
-                f'font-family:monospace;margin-top:2px">{html.escape(_msg)}</div></div>',
+                f'font-family:monospace;margin-top:2px">{escape_html(_msg)}</div></div>',
                 unsafe_allow_html=True,
             )
